@@ -39,6 +39,7 @@
 #define DL_DIR      "sdmc:/switch/romm/downloads"
 #define LOG_PATH    "sdmc:/switch/romm/log.txt"
 #define CONFIG_PATH "sdmc:/switch/romm/config.ini"
+#define INST_PATH   "sdmc:/switch/romm/installed.idx"   // rom id -> exact on-disk path of its downloaded file
 #define CONNECT_TIMEOUT_MS 5000
 #define RECV_TIMEOUT_SEC   10
 #define PAGE_LIMIT  50
@@ -162,8 +163,8 @@ static char   g_toast[192] = "";
 static double g_toast_until = 0;
 static double now_sec(void);                 // defined later; used by the UI for animation/toasts
 
-typedef struct { int active, sock, state; FILE*f; long done, total; char name[128]; char slug[32]; char fname[256];
-                 long rate_last_bytes; double rate_last_t; float rate; } DL; // name=display, fname=on-disk file; state: 1 active,2 done,3 fail
+typedef struct { int active, sock, state, id; FILE*f; long done, total; char name[128]; char slug[32]; char fname[256];
+                 long rate_last_bytes; double rate_last_t; float rate; } DL; // id=RomM rom id; name=display, fname=on-disk file; state: 1 active,2 done,3 fail
 static DL g_dl = { .sock=-1 };
 #define MAX_QUEUE 512
 typedef struct { int id; char name[128]; char slug[32]; } QItem;
@@ -1871,7 +1872,7 @@ static int dl_probe(const char*path,const char*auth,char*fname,int fnsz,long*tot
 static void start_download(int id, const char*name, const char*slugin){
     if(g_dl.active){ return; }
     if(g_user[0]==0){ return; }
-    copy_field(g_dl.name,sizeof(g_dl.name),name); g_dl.done=0; g_dl.total=-1; g_dl.f=NULL; g_dl.sock=-1; g_dl.state=0;
+    copy_field(g_dl.name,sizeof(g_dl.name),name); g_dl.id=id; g_dl.done=0; g_dl.total=-1; g_dl.f=NULL; g_dl.sock=-1; g_dl.state=0;
     g_dl.rate=0; g_dl.rate_last_bytes=0; g_dl.rate_last_t=0;
     make_auth(g_dl_auth,sizeof(g_dl_auth));
     char label[384]; url_encode(name[0]?name:"rom",label,sizeof(label));
@@ -2178,7 +2179,47 @@ static int gl_scan_dir(const char*dir,const char*const cands[],int nc,char*out,i
         if(stem_matches(e->d_name,cands,nc)){ snprintf(out,osz,"%s/%s",dir,e->d_name); found=1; break; } }
     closedir(d); return found;
 }
+// ---- installed-file index -------------------------------------------------
+// The surest way to know a downloaded game is on the SD card is to remember exactly where the
+// app put it, keyed by RomM's stable rom id - independent of how the on-disk filename relates
+// to the display name or fs_name (which is what defeats name-based matching for some PSP ISOs).
+// game_local_path() checks this first; if there's no entry (e.g. a file placed outside the app)
+// it falls back to scanning folders by name, so nothing that already works regresses.
+#define INST_MAX 2048
+static struct { int id; char path[512]; } g_inst[INST_MAX];
+static int g_ninst=0;
+static void inst_load(void){
+    g_ninst=0; FILE*f=fopen(INST_PATH,"r"); if(!f) return;
+    char line[600];
+    while(g_ninst<INST_MAX && fgets(line,sizeof(line),f)){
+        char*tab=strchr(line,'\t'); if(!tab) continue; *tab=0;
+        char*p=tab+1; size_t L=strlen(p); while(L>0 && (p[L-1]=='\n'||p[L-1]=='\r')) p[--L]=0;
+        int id=atoi(line); if(id<=0||!p[0]) continue;
+        g_inst[g_ninst].id=id; copy_field(g_inst[g_ninst].path,sizeof(g_inst[g_ninst].path),p); g_ninst++;
+    }
+    fclose(f);
+}
+static void inst_save(void){
+    FILE*f=fopen(INST_PATH,"w"); if(!f) return;
+    for(int i=0;i<g_ninst;i++) fprintf(f,"%d\t%s\n",g_inst[i].id,g_inst[i].path);
+    fclose(f);
+}
+static void inst_set(int id,const char*path){            // record (or update) where this rom id's file landed
+    if(id<=0||!path||!path[0]) return;
+    for(int i=0;i<g_ninst;i++) if(g_inst[i].id==id){ copy_field(g_inst[i].path,sizeof(g_inst[i].path),path); inst_save(); return; }
+    if(g_ninst<INST_MAX){ g_inst[g_ninst].id=id; copy_field(g_inst[g_ninst].path,sizeof(g_inst[g_ninst].path),path); g_ninst++; inst_save(); }
+}
+static int inst_lookup(int id,char*out,int osz){         // 1 if we recorded a path for this id AND it still exists
+    if(id<=0) return 0;
+    for(int i=0;i<g_ninst;i++) if(g_inst[i].id==id){
+        struct stat st; if(stat(g_inst[i].path,&st)==0){ copy_field(out,osz,g_inst[i].path); return 1; }
+        return 0;   // recorded but the file is gone (deleted or moved) -> let the folder scan decide
+    }
+    return 0;
+}
+
 static int game_local_path(const Game*g,char*out,int osz){
+    if(inst_lookup(g->id,out,osz)) return 1;   // exact path the app recorded at download time - no name guessing
     // Match the file by every name it could have been saved under: the download/display base,
     // its FAT-sanitised form, and the exact RomM fs_name (what the downloader actually writes) +
     // its FAT form. fs_name is the reliable key when the display name or full_path differ from
@@ -2468,13 +2509,15 @@ static void pump_download(void){
     } else {
         g_dl.state=2;
         logline("download done: %s (%ld of %ld bytes written)",g_dl.name,g_written,g_dl.total);
+        char finalpath[700]="";
         // The file was written as <fname>.part; rename to the real name only now, so its
         // presence means "complete". An interrupted download leaves the .part, which
         // refresh_installed() and the missing scan then correctly ignore.
         { char part[700],fin2[700];
           snprintf(part,sizeof(part),"%s/%s/%s.part",g_dl_base,g_dl.slug,g_dl.fname);
           snprintf(fin2,sizeof(fin2),"%s/%s/%s",g_dl_base,g_dl.slug,g_dl.fname);
-          remove(fin2); if(rename(part,fin2)!=0) logline("rename failed for %s (errno %d)",g_dl.fname,errno); }
+          remove(fin2); if(rename(part,fin2)!=0) logline("rename failed for %s (errno %d)",g_dl.fname,errno);
+          copy_field(finalpath,sizeof(finalpath),fin2); }
         write_playlist(g_dl.slug);
         // PPSSPP can't point elsewhere for ISOs, so move a finished PSP disc image into its
         // Games folder: if the routed emulator has one set, move the finished file into it
@@ -2489,11 +2532,12 @@ static void pump_download(void){
                 if(strcmp(src,dst)!=0){
                     mkdir(gd,0777);
                     remove(dst);                 // clear any stale copy so rename can't fail with EEXIST (errno 17)
-                    if(rename(src,dst)==0) logline("moved %s -> %s",g_dl.fname,gd);
+                    if(rename(src,dst)==0){ logline("moved %s -> %s",g_dl.fname,gd); copy_field(finalpath,sizeof(finalpath),dst); }
                     else logline("move failed for %s (errno %d) - left in downloads",g_dl.fname,errno);
                 }
             } else logline("move skipped (%s): no games folder set",emu_name(me));
           } }
+        inst_set(g_dl.id,finalpath);   // remember exactly where this rom id landed, so install detection never has to guess the filename
     }
     scan_downloads();
     refresh_installed(); rebuild_view();   // a game may have just become installed -> update badge + any installed filter
@@ -2936,6 +2980,7 @@ int main(int argc, char**argv){
     else logline("shared font load failed");
 
     load_config();
+    inst_load();   // remembered download locations (rom id -> on-disk path) for reliable install detection
     if(needs_login()) first_login_flow(&pad);   // first boot (or after Clear saved login): guided setup
     if(strcmp(g_seenver,ROMM_VER)!=0){ g_changelog=1; g_cl_first=1; g_cl_scroll=0; }   // first launch of a new version
     Mode lmode=MODE_PLATFORMS; int psel=0, gsel=0, dsel=0, ssel=0, bsel=0, rasel=0, pssel=0, emusel=0, svsel=0;
