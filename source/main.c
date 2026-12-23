@@ -94,6 +94,7 @@ static int  g_nview  = 0;
 static const char* SORT_NAMES[3]   = {"A-Z","Z-A","Installed first"};
 static const char* FILTER_NAMES[3] = {"All","Installed","Not installed"};
 static void rebuild_view(void);   // defined below; called after each load
+static void refresh_installed(void);   // defined below; re-detects on-SD games after every (re)load
 
 #define NTHEMES 15
 // the first five keep their old slots so a saved theme index still means the same color
@@ -615,7 +616,7 @@ static int load_games_for_platform(int pid, const char*pname){
     if(!status_is_200(g_resp)){logline("roms not 200"); return -1;}
     char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
     int added=parse_append(body); if(added<0){logline("parse failed"); return -1;}
-    g_offset=g_ngames; rebuild_view();   // search is applied server-side via g_searchq; build filter/sort view
+    g_offset=g_ngames; refresh_installed();   // detect on-SD games (incl. just-downloaded) + build filter/sort view
     logline("Loaded %d of %d games",g_ngames,g_total); return g_ngames;
 }
 // Search the whole library (all platforms) via the server-side search term.
@@ -628,7 +629,7 @@ static int load_search_all(void){
     if(!status_is_200(g_resp)){logline("search not 200"); return -1;}
     char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
     int added=parse_append(body); if(added<0){logline("parse failed"); return -1;}
-    g_offset=g_ngames; rebuild_view(); logline("Search: %d of %d games",g_ngames,g_total); return g_ngames;
+    g_offset=g_ngames; refresh_installed(); logline("Search: %d of %d games",g_ngames,g_total); return g_ngames;
 }
 
 // Fetch the next page for the current platform and append. Returns # added.
@@ -641,7 +642,7 @@ static int load_more(void){
     int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0) return 0;
     if(!status_is_200(g_resp)) return 0;
     char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
-    int added=parse_append(body); if(added>0){ g_offset+=added; logline("Loaded more: %d of %d",g_ngames,g_total); rebuild_view(); }
+    int added=parse_append(body); if(added>0){ g_offset+=added; logline("Loaded more: %d of %d",g_ngames,g_total); refresh_installed(); }
     return added;
 }
 // Pull every remaining page for this platform, so search/sort/filter see the whole set.
@@ -2262,6 +2263,7 @@ static void launch_game(const Game*g){
             {"gb","gambatte"},{"gbc","gambatte"},{"gba","mgba"},
             {"genesis","genesis_plus_gx"},{"nes","fceumm"},{"snes","snes9x"},
             {"n64","mupen64plus_next"},{"nds","melonds"},
+            {"arcade","fbneo"},{"neogeo","fbneo"},   // arcade romsets (jpark.zip etc.) need the FBNeo core, not the GB default
         };
         char coreslot[160] = "sdmc:/retroarch/cores/gambatte_libretro_libnx.nro";
         const char *sl = strrchr(romarg,'/');
