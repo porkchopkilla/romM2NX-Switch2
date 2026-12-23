@@ -56,7 +56,7 @@
 #define TXT_R 0.92f
 #define TXT_G 0.93f
 #define TXT_B 0.96f
-#define ROMM_VER "1.03-beta1"
+#define ROMM_VER "1.03-beta2"
 #define DIM_R 0.55f
 #define DIM_G 0.58f
 #define DIM_B 0.66f
@@ -117,7 +117,8 @@ static char  g_ra_consoles[CONSOLE_CSV]  = "";
 // the user adds them from Settings > Emulator settings > Add a new emulator.
 #define MAX_CUST 16
 typedef struct { char name[32], nro[256], games[256], sav[256], sta[256];
-                 char consoles[CONSOLE_CSV], saveext[16], stateext[16]; } CustEmu;
+                 char consoles[CONSOLE_CSV], saveext[16], stateext[16];
+                 int idmode; } CustEmu;   // idmode: 0 = name saves by ROM filename, 1 = by disc/game id (PPSSPP etc.)
 static CustEmu g_cust[MAX_CUST];
 static int     g_ncust = 0;
 static int     g_cur_emu = 1;        // which custom emulator the config sub-screen is editing
@@ -218,6 +219,8 @@ static const char* emu_sta(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].sta : g
 static const char* emu_playlist(int e){ return (e>=1&&e<=g_ncust)?"" : g_ra_dir; }
 static const char* emu_saveext(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].saveext : ".srm"; }
 static const char* emu_stateext(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].stateext : ".state"; }
+// Save-naming mode: 0 = by ROM filename (RetroArch, SW2 family, Dolphin, melonDS), 1 = by disc/game id (PPSSPP).
+static int emu_idmode(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].idmode : 0; }   // RetroArch = filename
 static const char* emu_games(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].games : ""; }
 // The nth comma-separated entry of a CSV set (0-based). 1 on success.
 static int csv_nth(const char*csv,int idx,char*out,int osz){
@@ -287,8 +290,8 @@ static void save_config(void){ FILE*f=fopen(CONFIG_PATH,"w"); if(!f)return;
             g_ra_consoles,g_ra_exts,g_seenver,g_theme,g_beta,g_ncust);
     for(int i=0;i<g_ncust;i++){ CustEmu*c=&g_cust[i];
         fprintf(f,"cust%d_name=%s\ncust%d_nro=%s\ncust%d_games=%s\ncust%d_sav=%s\ncust%d_sta=%s\n"
-                  "cust%d_consoles=%s\ncust%d_saveext=%s\ncust%d_stateext=%s\n",
-            i,c->name, i,c->nro, i,c->games, i,c->sav, i,c->sta, i,c->consoles, i,c->saveext, i,c->stateext); }
+                  "cust%d_consoles=%s\ncust%d_saveext=%s\ncust%d_stateext=%s\ncust%d_idmode=%d\n",
+            i,c->name, i,c->nro, i,c->games, i,c->sav, i,c->sta, i,c->consoles, i,c->saveext, i,c->stateext, i,c->idmode); }
     fclose(f); }
 static void load_config(void){
     FILE*f=fopen(CONFIG_PATH,"r"); if(!f){apply_theme();return;} char line[320];
@@ -323,6 +326,7 @@ static void load_config(void){
                 else if(!strcmp(fld,"consoles"))copy_field(c->consoles,sizeof(c->consoles),v);
                 else if(!strcmp(fld,"saveext"))copy_field(c->saveext,sizeof(c->saveext),v);
                 else if(!strcmp(fld,"stateext"))copy_field(c->stateext,sizeof(c->stateext),v);
+                else if(!strcmp(fld,"idmode"))c->idmode=atoi(v)?1:0;
             }
         }
         // legacy keys (pre-0.10): fold SW2PS2/PPSSPP into custom emulators on first load
@@ -344,8 +348,8 @@ static void load_config(void){
         else if(!strcmp(k,"pspplaylists")){ seen_psp=1; }
     } fclose(f);
     if(!newfmt){   // migrate: an existing SW2PS2/PPSSPP setup becomes the first two custom emulators
-        if(seen_ps2 && g_ncust<MAX_CUST){ copy_field(mps2.name,sizeof(mps2.name),"SW2PS2"); g_cust[g_ncust++]=mps2; }
-        if(seen_psp && g_ncust<MAX_CUST){ copy_field(mpsp.name,sizeof(mpsp.name),"PPSSPP"); g_cust[g_ncust++]=mpsp; }
+        if(seen_ps2 && g_ncust<MAX_CUST){ copy_field(mps2.name,sizeof(mps2.name),"SW2PS2"); mps2.idmode=0; g_cust[g_ncust++]=mps2; }   // SW2PS2 names by filename
+        if(seen_psp && g_ncust<MAX_CUST){ copy_field(mpsp.name,sizeof(mpsp.name),"PPSSPP"); mpsp.idmode=1; g_cust[g_ncust++]=mpsp; }   // PPSSPP names by disc id
     }
     apply_theme();
 }
@@ -923,7 +927,7 @@ static void draw_button(float x,float y,float w,float h,Font*base,int focused,in
 static int game_local_path(const Game*g,char*out,int osz);    // defined with the download helpers below
 
 // The detail screen's action buttons: a 2-col grid (0..5) then a full-width Delete (6).
-enum { D_DOWNLOAD, D_PLAY, D_DELETE, D_NBTN };
+enum { D_DOWNLOAD, D_PLAY, D_DELETE, D_SAVE_UP, D_SAVE_DN, D_STATE_UP, D_STATE_DN, D_NBTN };
 
 // Pull the full rom record once to get its IGDB summary, when the games list didn't include one.
 static void fetch_desc(Game*g){
@@ -1014,6 +1018,14 @@ static void draw_detail(int sel,int bsel){
               rect(ix0-t,dy-t,t,dh+2*t,1,1,1,0.9f); rect(ix0+bw,dy-t,t,dh+2*t,1,1,1,0.9f); }
     float dt=have?1.0f:0.5f;
     text_fit_center(&g_font,&g_small,ix0+bw*0.5f,dy+dh*0.5f+g_font.px*0.34f,bw-18,"Delete download",dt,dt*0.92f,dt*0.92f,1.0f);
+
+    // --- save / save-state sync (2x2): upload/download each, enabled once a server+login is set ---
+    int sync_ok = g_host[0] && g_user[0];
+    float sh=56, s2y=dy+dh+gap, s3y=s2y+sh+gap;
+    draw_button(ix0, s2y, half,sh, &g_small, bsel==D_SAVE_UP,  sync_ok, "Upload save");
+    draw_button(cx2, s2y, half,sh, &g_small, bsel==D_SAVE_DN,  sync_ok, "Download save");
+    draw_button(ix0, s3y, half,sh, &g_small, bsel==D_STATE_UP, sync_ok, "Upload state");
+    draw_button(cx2, s3y, half,sh, &g_small, bsel==D_STATE_DN, sync_ok, "Download state");
 
     // --- description panel, to the right of the buttons (auto-scrolls if long) ---
     float dx=ix0+bw+24; float dw2=g_w-dx-40; if(dw2>120){ float dpy=r0y-24, dph=(g_h-48)-dpy-24; draw_desc(g,dx,dpy,dw2,dph,g_detail_open_t); }
@@ -1217,7 +1229,7 @@ enum { S_SERVERSETUP, S_THEME, S_EMU, S_UPDATE, S_CHANGELOG, NSET };
 // Server setup submenu rows.
 enum { SV_SERVER, SV_USER, SV_PASS, SV_TEST, SV_DLDIR, SV_BETA, SV_CLEAR, NSVSET };
 enum { R_NRO, R_PLAYLIST, R_SAVES, R_STATES, R_CONSOLES, R_REBUILD, NRSET }; // RetroArch fixed rows (dynamic per-console rows follow)
-enum { P_NRO, P_GAMES, P_SAVES, P_STATES, P_CONSOLES, NPSET }; // custom-emulator config rows
+enum { P_NRO, P_GAMES, P_SAVES, P_STATES, P_CONSOLES, P_IDMODE, NPSET }; // custom-emulator config rows
 
 // Draw one label/value settings row with the shared look. Returns the row's top y.
 static float settings_row(int i,int sel,float y,float rh,const char*label,const char*val){
@@ -1257,11 +1269,13 @@ static void hover_tip(int key,const char*desc){
 static const char* CHANGELOG =
 "romM2NX  -  what's new\n"
 "\n"
-"1.03-beta1  (BETA)\n"
-"- Library search: press X to filter the current system by name.\n"
-"- Filter (ZL): All / Installed / Not installed.  Sort (ZR): A-Z / Z-A / Installed first.\n"
-"- Fixed downloads failing for titles with special characters (e.g. an en-dash in\n"
-"  the name) - filenames are now cleaned to safe characters before saving.\n"
+"1.03-beta2  (BETA)\n"
+"- Save & save-state sync is back: on the game screen, Upload/Download save and\n"
+"  Upload/Download state talk to your RomM server.\n"
+"- Works for RetroArch, SW2NES/SNES/PS2 and PPSSPP states. Set each emulator's\n"
+"  Save naming (ROM filename, or Game/disc ID for PPSSPP) in Emulator settings.\n"
+"- Library search (X), filter (ZL), sort (ZR), and the special-character download\n"
+"  fix from beta1.\n"
 "~~~\n"
 "1.02\n"
 "- New Server setup menu gathers the server address, login, download folder,\n"
@@ -1499,7 +1513,7 @@ static void draw_emu_settings(int emu,int sel){
     char ttl[64]; snprintf(ttl,sizeof(ttl),"%s settings",emu_name(emu));
     topbar(g_result[0]?g_result:ttl);
     char l0[64]; snprintf(l0,sizeof(l0),"%s .nro path",emu_name(emu));
-    const char* labels[NPSET]={l0,"Games / ISO folder","Saves folder","States folder","Associated consoles"};
+    const char* labels[NPSET]={l0,"Games / ISO folder","Saves folder","States folder","Associated consoles","Save naming"};
     const char*en=emu_name(emu);
     char d0[96],d1[96],d2[96],d3[96],d4[96];
     snprintf(d0,sizeof(d0),"Full path to the %s .nro that games launch through. A opens a file browser.",en);
@@ -1507,7 +1521,8 @@ static void draw_emu_settings(int emu,int sel){
     snprintf(d2,sizeof(d2),"Folder where %s stores in-game saves.",en);
     snprintf(d3,sizeof(d3),"Folder where %s stores save states.",en);
     snprintf(d4,sizeof(d4),"Which systems launch through %s. A opens the checklist.",en);
-    const char* descs[NPSET]={d0,d1,d2,d3,d4};
+    const char* d5="How this emulator names save files. ROM filename for most; Game/disc ID for PPSSPP.";
+    const char* descs[NPSET]={d0,d1,d2,d3,d4,d5};
     char vals[NPSET][256];
     const char*nro=emu_nro(emu),*gm=emu_games(emu),*sv=emu_sav(emu),*st=emu_sta(emu);
     snprintf(vals[P_NRO],256,"%s   (A to browse)",nro[0]?nro:"(not set)");
@@ -1515,6 +1530,7 @@ static void draw_emu_settings(int emu,int sel){
     snprintf(vals[P_SAVES],256,"%s   (A to browse)",sv[0]?sv:"(not set)");
     snprintf(vals[P_STATES],256,"%s   (A to browse)",st[0]?st:"(not set)");
     snprintf(vals[P_CONSOLES],256,"%d assigned   (A to choose)",csv_count(emu_consoles(emu)));
+    snprintf(vals[P_IDMODE],256,"%s   (A to toggle)",emu_idmode(emu)?"Game / disc ID (PPSSPP)":"ROM filename (default)");
     float y=96, rh=64;
     for(int i=0;i<NPSET;i++) settings_row(i,sel,y,rh,labels[i],vals[i]);
     hover_tip((emu==1?200:300)+sel, (sel>=0&&sel<NPSET)?descs[sel]:"");
@@ -1881,8 +1897,8 @@ static unsigned char* read_file_alloc(const char*path,long*outlen){
     *outlen=sz; return buf;
 }
 // kind: 0 = save (/api/saves, saveFile), 1 = state (/api/states, stateFile).
-// Save/state sync is shelved for now (emulators name saves too inconsistently); kept for later.
-__attribute__((unused)) static void upload_asset(const Game*g,int kind){
+// Finds the game's local save/state file (named per the emulator's naming mode) and uploads it.
+static void upload_asset(const Game*g,int kind){
     if(g_host[0]==0 || g_user[0]==0){ toast("Set up your server and login first"); return; }
     int emu=emu_for_game(g);                                 // route by associated console
     const char*dir   = kind? emu_sta(emu) : emu_sav(emu);
@@ -1890,13 +1906,16 @@ __attribute__((unused)) static void upload_asset(const Game*g,int kind){
     const char*api   = kind? "states" : "saves";
     if(!dir[0]){ char m[160]; snprintf(m,sizeof(m),"Set the %s %s folder in settings",emu_name(emu),kind?"states":"saves"); toast(m); return; }
     char full[700]; int found=0; char keydesc[160];
-    if(emu==0){                                   // RetroArch: save is named after the ROM content file
+    if(emu_idmode(emu)==0){                       // filename mode: save is named after the ROM file (RetroArch, SW2*, Dolphin, melonDS)
         char rom[700],base[256];
         if(game_local_path(g,rom,sizeof(rom))){ const char*bn=strrchr(rom,'/'); bn=bn?bn+1:rom; copy_field(base,sizeof(base),bn); char*dot=strrchr(base,'.'); if(dot&&dot!=base)*dot=0; }
         else game_base(g,base,sizeof(base));
-        char ext[16]; ra_console_ext(g->slug,kind,ext,sizeof(ext));   // per-console override, default .srm/.state
+        char ext[16];
+        if(emu==0) ra_console_ext(g->slug,kind,ext,sizeof(ext));      // RetroArch per-console override
+        else copy_field(ext,sizeof(ext), kind?emu_stateext(emu):emu_saveext(emu));
+        if(!ext[0]) copy_field(ext,sizeof(ext), kind?".state":".srm");
         if(!kind){ const char*se[1]={ext}; found=find_asset(dir,base,se,1,full,sizeof(full)); }
-        else {                                    // states: the extension plus RetroArch's slot variants
+        else {                                    // states: the extension plus common slot variants
             char ex[12][24]; const char*sp[12]; int ne=0;
             snprintf(ex[ne],sizeof(ex[0]),"%s",ext); sp[ne]=ex[ne]; ne++;
             snprintf(ex[ne],sizeof(ex[0]),"%s.auto",ext); sp[ne]=ex[ne]; ne++;
@@ -1904,11 +1923,11 @@ __attribute__((unused)) static void upload_asset(const Game*g,int kind){
             found=find_asset(dir,base,sp,ne,full,sizeof(full));
         }
         snprintf(keydesc,sizeof(keydesc),"\"%s\"%s",base,ext);
-    } else {                                      // SW2PS2 / PPSSPP: save is named by the game's internal id
+    } else {                                      // disc-id mode: save is named by the game's internal id (PPSSPP)
         char key[64]=""; const char*ext = kind? emu_stateext(emu):emu_saveext(emu);
-        if(!ext[0]){ char m[200]; snprintf(m,sizeof(m),"Set the %s %s extension in settings",emu_name(emu),kind?"state":"save"); toast(m); return; }
+        if(!ext[0]) copy_field(ext,sizeof(ext), kind?".ppst":".bin");
         char iso[700]; int haveiso=find_emu_iso(g,emu,iso,sizeof(iso));
-        if(haveiso){ int r = (emu==1)? ps2_serial(iso,key,sizeof(key)) : psp_discid(iso,key,sizeof(key)); (void)r; }
+        if(haveiso){ psp_discid(iso,key,sizeof(key)); if(!key[0]) ps2_serial(iso,key,sizeof(key)); }   // PSP disc id, else PS2 serial
         if(!key[0]){ char m[240]; snprintf(m,sizeof(m),"Couldn't read the %s game id - set its games/ISO folder in settings (.iso only)",emu_name(emu)); toast(m); logline("%s: id read failed for rom %d (iso=%d)",emu_name(emu),g->id,haveiso); return; }
         found = find_asset_id(dir,key,ext,3,full,sizeof(full));
         snprintf(keydesc,sizeof(keydesc),"%s*%s",key,ext);
@@ -1994,7 +2013,7 @@ static void refresh_installed(void){
     rebuild_view();   // keep the view (and any "Installed" filter) consistent with install state
 }
 // Pull the newest save (kind 0) / state (kind 1) from the server into the local folder.
-__attribute__((unused)) static void download_asset(const Game*g,int kind){
+static void download_asset(const Game*g,int kind){
     if(g_host[0]==0 || g_user[0]==0){ toast("Set up your server and login first"); return; }
     const char*api=kind?"states":"saves";
     int emu=emu_for_game(g);                                 // route by associated console
@@ -2444,6 +2463,11 @@ static int detail_hit(void){      // mirrors draw_detail's button grid
     if(hit(ix0,r0y,half,r0h)) return D_DOWNLOAD;
     if(hit(cx2,r0y,half,r0h)) return D_PLAY;
     float dy=r0y+r0h+gap, dh=60; if(hit(ix0,dy,bw,dh)) return D_DELETE;
+    float sh=56, s2y=dy+dh+gap, s3y=s2y+sh+gap;   // mirrors the 2x2 sync grid
+    if(hit(ix0,s2y,half,sh)) return D_SAVE_UP;
+    if(hit(cx2,s2y,half,sh)) return D_SAVE_DN;
+    if(hit(ix0,s3y,half,sh)) return D_STATE_UP;
+    if(hit(cx2,s3y,half,sh)) return D_STATE_DN;
     return -1;
 }
 
@@ -2657,10 +2681,17 @@ int main(int argc, char**argv){
                 else {
                 Game*gg=&g_games[g_vidx[gsel]];
                 { int th=detail_hit(); if(th>=0){ bsel=th; k|=HidNpadButton_A; g_tap=0; } }
-                if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){  if(bsel==D_PLAY) bsel=D_DOWNLOAD; }
-                if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){ if(bsel==D_DOWNLOAD) bsel=D_PLAY; }
-                if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){    if(bsel==D_DELETE) bsel=D_DOWNLOAD; }
-                if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(bsel!=D_DELETE) bsel=D_DELETE; }
+                // grid nav:  [Download|Open]  /  [Delete]  /  [Upload save|Download save]  /  [Upload state|Download state]
+                if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){
+                    if(bsel==D_PLAY)bsel=D_DOWNLOAD; else if(bsel==D_SAVE_DN)bsel=D_SAVE_UP; else if(bsel==D_STATE_DN)bsel=D_STATE_UP; }
+                if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){
+                    if(bsel==D_DOWNLOAD)bsel=D_PLAY; else if(bsel==D_SAVE_UP)bsel=D_SAVE_DN; else if(bsel==D_STATE_UP)bsel=D_STATE_DN; }
+                if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){
+                    if(bsel==D_DELETE)bsel=D_DOWNLOAD; else if(bsel==D_SAVE_UP||bsel==D_SAVE_DN)bsel=D_DELETE;
+                    else if(bsel==D_STATE_UP)bsel=D_SAVE_UP; else if(bsel==D_STATE_DN)bsel=D_SAVE_DN; }
+                if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){
+                    if(bsel==D_DOWNLOAD||bsel==D_PLAY)bsel=D_DELETE; else if(bsel==D_DELETE)bsel=D_SAVE_UP;
+                    else if(bsel==D_SAVE_UP)bsel=D_STATE_UP; else if(bsel==D_SAVE_DN)bsel=D_STATE_DN; }
                 if(bsel!=D_DELETE) g_del_confirm_until=0;           // leaving Delete cancels the pending confirm
                 if(k&HidNpadButton_A){
                     switch(bsel){
@@ -2674,6 +2705,10 @@ int main(int argc, char**argv){
                                 if(gsel>=g_nview)gsel=g_nview-1; if(gsel<0)gsel=0; if(g_nview==0)lmode=MODE_LIST; }
                             else { g_del_confirm_until=now_sec()+4.0; toast("Press Delete again to remove this download"); }
                             break; }
+                        case D_SAVE_UP:   upload_asset(gg,0);   break;
+                        case D_SAVE_DN:   download_asset(gg,0); break;
+                        case D_STATE_UP:  upload_asset(gg,1);   break;
+                        case D_STATE_DN:  download_asset(gg,1); break;
                     } }
                 else if(k&HidNpadButton_B){ lmode=MODE_LIST; }
                 }
@@ -2756,6 +2791,7 @@ int main(int argc, char**argv){
                 else if(pssel==P_SAVES){ g_result[0]=0; fb_open(FB_CUST_SAVES, emu_sav(e)[0]?emu_sav(e):"sdmc:/switch"); g_fb.emu=e; }
                 else if(pssel==P_STATES){ g_result[0]=0; fb_open(FB_CUST_STATES, emu_sta(e)[0]?emu_sta(e):"sdmc:/switch"); g_fb.emu=e; }
                 else if(pssel==P_CONSOLES){ g_result[0]=0; cpick_open(e); }
+                else if(pssel==P_IDMODE){ g_cust[e-1].idmode = !g_cust[e-1].idmode; save_config(); g_result[0]=0; }
             }
             if(k&HidNpadButton_B){ g_subscreen=SUB_EMU; g_result[0]=0; }
             if(g_cp.active) draw_cpick(); else if(g_subscreen==SUB_CUST) draw_emu_settings(g_cur_emu,pssel); else draw_emu_list(emusel);
