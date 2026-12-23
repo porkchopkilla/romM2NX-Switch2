@@ -764,11 +764,11 @@ static void draw_installed_badge(float cx,float cy,float cw){
 // instead of hitting the server again.
 static void load_cover(Game*g){
     g->cover_state=2;                       // assume none unless we succeed
-    if(!g->cover[0]) return;
     if(g_texcount>=MAX_TEX) return;         // cap GPU memory; show placeholder beyond this
     char cache[320]; snprintf(cache,sizeof(cache),"%s/covers/%d",BASE_DIR,g->id);
-    int w,h,ch; unsigned char*px=stbi_load(cache,&w,&h,&ch,4);   // 1) try the SD cache
-    if(!px){                                                      // 2) cache miss -> fetch over the network
+    int w,h,ch; unsigned char*px=stbi_load(cache,&w,&h,&ch,4);   // 1) try the SD cache first (keyed by id; works offline)
+    if(!px){                                                      // 2) cache miss -> fetch over the network (needs the URL)
+        if(!g->cover[0]) return;            // no cached art and no URL (e.g. offline library) -> placeholder
         char auth[320]; make_auth(auth,sizeof(auth));
         int got=http_get(g_host,g_port,g->cover,auth,(char*)g_img,sizeof(g_img));
         if(got<=0) return;
@@ -1376,6 +1376,16 @@ static void hover_tip(int key,const char*desc){
 static const char* CHANGELOG =
 "romM2NX  -  what's new\n"
 "\n"
+"1.06\n"
+"- OFFLINE LAUNCHER: if the RomM server can't be reached, romM2NX now opens\n"
+"  straight to your downloaded games so you can browse and launch them with no\n"
+"  connection. It still tries the server first and reconnects automatically.\n"
+"- IMPORTANT: re-download each game once on 1.06 so it's registered for offline\n"
+"  use. Games downloaded on earlier versions show online, but won't launch\n"
+"  offline until you re-download them on this build.\n"
+"- Offline cover art: covers already cached from browsing online are shown in the\n"
+"  offline library instead of a placeholder.\n"
+"~~~\n"
 "1.05\n"
 "- PSP/PPSSPP games now show as installed after the ISO is moved to the Games\n"
 "  folder, so they launch with RS / Open in emulator. Install detection now also\n"
@@ -2245,7 +2255,7 @@ static int build_offline_library(void){
         const char*nm=g_inst[i].name[0]?g_inst[i].name:(sl?sl+1:g_inst[i].path);
         copy_field(g->name,sizeof(g->name),nm);
         copy_field(g->slug,sizeof(g->slug),g_inst[i].slug);
-        g->installed=1; g->cover_state=2; g->desc_state=2;   // 2=none: never try to fetch art/desc offline
+        g->installed=1; g->cover_state=0; g->desc_state=2;   // cover_state 0: load the cached cover from SD if present; desc 2=none offline
         g_ngames++;
     }
     g_cur_pid=-1; copy_field(g_cur_platform,sizeof(g_cur_platform),"Installed (offline)");
