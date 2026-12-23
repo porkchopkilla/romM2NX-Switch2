@@ -2,7 +2,7 @@
 
 A native [RomM](https://github.com/rommapp/romm) client for the jailbroken **Nintendo Switch 2** (kaiHEN / Ounce homebrew). Browse your self-hosted RomM library on the console, download games straight to the SD card, and hand them off to your emulators from one place and yes, this works with your own switch 2 .nup files stored on your server.
 
-> **Status:** stable — **v1.05**.
+> **Status:** stable — **v1.06**.
 
 ---
 
@@ -28,6 +28,7 @@ Please don't use it, or open issues/requests, for piracy. This project won't add
 - **Search, filter & sort** — in a system press **X** to search it (or *Search all systems* from the systems list); **ZL** filters by installed state and **ZR** sorts. Search runs on the server, so it's fast on big libraries, and accented titles match their plain spelling.
 - **Add your own emulators** — a fresh install comes with RetroArch; add any other homebrew emulator yourself (Dolphin, PPSSPP, SW2PS2, a Switch `.nup` launcher, etc.) through *Settings → Emulator settings → Add a new emulator*. Each gets its own launch path, folders, and assigned consoles.
 - **Automatic file routing** — when an emulator has a Games/ISO folder set, downloads for its assigned consoles are moved there automatically (e.g. PSP ISOs into PPSSPP's folder) so the emulator can see them.
+- **Works offline as a launcher** — if the RomM server can't be reached, romM2NX still opens straight to an **Installed (offline)** library of the games you've already downloaded, so you can browse and launch them with no connection. (Cover art and descriptions need the server, so they're skipped offline.) It reconnects automatically the next time the server is reachable.
 - **Built-in updater** — *Settings → Check for updates* downloads the latest `.nro` from GitHub with a progress window and prompts you to restart into it. No more plugging the console in to move files by hand. An opt-in **beta channel** (in *Server setup*) pulls pre-release builds for testing.
 - **Guided first-run setup** — on first launch romM2NX asks for your server address, checks it's reachable, then your username and password; it's remembered afterward. *Clear saved login* in *Server setup* brings the setup screen back.
 - **Quality of life** — theme colors, touch + L/R tab navigation (works inside every sub-menu), hold-to-repeat on the d-pad/stick, smooth scrolling for long lists, hover tooltips on settings, SD caching of cover art, a safe-guarded delete button, and a first-boot changelog (full history under *Settings → Change logs*).

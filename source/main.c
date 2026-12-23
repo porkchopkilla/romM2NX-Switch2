@@ -57,7 +57,7 @@
 #define TXT_R 0.92f
 #define TXT_G 0.93f
 #define TXT_B 0.96f
-#define ROMM_VER "1.05"
+#define ROMM_VER "1.06"
 // Save / save-state sync UI. 1 = include it (beta channel). 0 = omit the game-menu
 // Upload/Download save & state buttons and their settings rows (main 1.03 release).
 // The Makefile can override this with -DROMM_SAVESYNC=0.
@@ -2180,34 +2180,49 @@ static int gl_scan_dir(const char*dir,const char*const cands[],int nc,char*out,i
     closedir(d); return found;
 }
 // ---- installed-file index -------------------------------------------------
-// The surest way to know a downloaded game is on the SD card is to remember exactly where the
-// app put it, keyed by RomM's stable rom id - independent of how the on-disk filename relates
-// to the display name or fs_name (which is what defeats name-based matching for some PSP ISOs).
-// game_local_path() checks this first; if there's no entry (e.g. a file placed outside the app)
-// it falls back to scanning folders by name, so nothing that already works regresses.
+// Remember exactly where each downloaded game landed, keyed by RomM's stable rom id, plus its
+// slug and display name. game_local_path() uses the path for reliable install detection (no
+// filename guessing), and build_offline_library() uses the name+slug to present a launchable
+// library when the server can't be reached. Line format: id<TAB>slug<TAB>name<TAB>path.
 #define INST_MAX 2048
-static struct { int id; char path[512]; } g_inst[INST_MAX];
+static struct { int id; char slug[40]; char name[160]; char path[512]; } g_inst[INST_MAX];
 static int g_ninst=0;
 static void inst_load(void){
     g_ninst=0; FILE*f=fopen(INST_PATH,"r"); if(!f) return;
-    char line[600];
+    char line[840];
     while(g_ninst<INST_MAX && fgets(line,sizeof(line),f)){
-        char*tab=strchr(line,'\t'); if(!tab) continue; *tab=0;
-        char*p=tab+1; size_t L=strlen(p); while(L>0 && (p[L-1]=='\n'||p[L-1]=='\r')) p[--L]=0;
-        int id=atoi(line); if(id<=0||!p[0]) continue;
-        g_inst[g_ninst].id=id; copy_field(g_inst[g_ninst].path,sizeof(g_inst[g_ninst].path),p); g_ninst++;
+        size_t L=strlen(line); while(L>0 && (line[L-1]=='\n'||line[L-1]=='\r')) line[--L]=0;
+        char*t1=strchr(line,'\t'); if(!t1) continue; *t1=0;
+        int id=atoi(line); if(id<=0) continue;
+        char *slug="", *name="", *path="";
+        char*t2=strchr(t1+1,'\t');
+        if(t2){ *t2=0; slug=t1+1; char*t3=strchr(t2+1,'\t');
+                if(t3){ *t3=0; name=t2+1; path=t3+1; }    // new: id,slug,name,path
+                else { path=t2+1; } }                     // 3 fields: treat as id,slug,path
+        else { path=t1+1; }                               // legacy 1.05: id,path
+        if(!path[0]) continue;
+        g_inst[g_ninst].id=id;
+        copy_field(g_inst[g_ninst].slug,sizeof(g_inst[g_ninst].slug),slug);
+        copy_field(g_inst[g_ninst].name,sizeof(g_inst[g_ninst].name),name);
+        copy_field(g_inst[g_ninst].path,sizeof(g_inst[g_ninst].path),path);
+        g_ninst++;
     }
     fclose(f);
 }
 static void inst_save(void){
     FILE*f=fopen(INST_PATH,"w"); if(!f) return;
-    for(int i=0;i<g_ninst;i++) fprintf(f,"%d\t%s\n",g_inst[i].id,g_inst[i].path);
+    for(int i=0;i<g_ninst;i++) fprintf(f,"%d\t%s\t%s\t%s\n",g_inst[i].id,g_inst[i].slug,g_inst[i].name,g_inst[i].path);
     fclose(f);
 }
-static void inst_set(int id,const char*path){            // record (or update) where this rom id's file landed
+static void inst_set(int id,const char*slug,const char*name,const char*path){   // record/update where this rom id landed
     if(id<=0||!path||!path[0]) return;
-    for(int i=0;i<g_ninst;i++) if(g_inst[i].id==id){ copy_field(g_inst[i].path,sizeof(g_inst[i].path),path); inst_save(); return; }
-    if(g_ninst<INST_MAX){ g_inst[g_ninst].id=id; copy_field(g_inst[g_ninst].path,sizeof(g_inst[g_ninst].path),path); g_ninst++; inst_save(); }
+    int i=0; for(;i<g_ninst;i++) if(g_inst[i].id==id) break;
+    if(i==g_ninst){ if(g_ninst>=INST_MAX) return; g_ninst++; }
+    g_inst[i].id=id;
+    copy_field(g_inst[i].slug,sizeof(g_inst[i].slug),slug?slug:"");
+    copy_field(g_inst[i].name,sizeof(g_inst[i].name),name?name:"");
+    copy_field(g_inst[i].path,sizeof(g_inst[i].path),path);
+    inst_save();
 }
 static int inst_lookup(int id,char*out,int osz){         // 1 if we recorded a path for this id AND it still exists
     if(id<=0) return 0;
@@ -2216,6 +2231,27 @@ static int inst_lookup(int id,char*out,int osz){         // 1 if we recorded a p
         return 0;   // recorded but the file is gone (deleted or moved) -> let the folder scan decide
     }
     return 0;
+}
+// Build a launchable library from the index when the server can't be reached: every recorded
+// game whose file still exists on the SD card, as one flat "Installed (offline)" list. Launch
+// works because game_local_path() resolves the path by rom id and routing uses the stored slug.
+static int build_offline_library(void){
+    reset_games();
+    for(int i=0;i<g_ninst && g_ngames<MAX_GAMES;i++){
+        struct stat st; if(stat(g_inst[i].path,&st)!=0) continue;   // skip entries whose file is gone
+        Game*g=&g_games[g_ngames]; memset(g,0,sizeof(*g));
+        g->id=g_inst[i].id;
+        const char*sl=strrchr(g_inst[i].path,'/');
+        const char*nm=g_inst[i].name[0]?g_inst[i].name:(sl?sl+1:g_inst[i].path);
+        copy_field(g->name,sizeof(g->name),nm);
+        copy_field(g->slug,sizeof(g->slug),g_inst[i].slug);
+        g->installed=1; g->cover_state=2; g->desc_state=2;   // 2=none: never try to fetch art/desc offline
+        g_ngames++;
+    }
+    g_cur_pid=-1; copy_field(g_cur_platform,sizeof(g_cur_platform),"Installed (offline)");
+    g_total=g_ngames; g_offset=g_ngames; rebuild_view();
+    logline("offline library: %d installed game(s) from index",g_ngames);
+    return g_ngames;
 }
 
 static int game_local_path(const Game*g,char*out,int osz){
@@ -2537,7 +2573,7 @@ static void pump_download(void){
                 }
             } else logline("move skipped (%s): no games folder set",emu_name(me));
           } }
-        inst_set(g_dl.id,finalpath);   // remember exactly where this rom id landed, so install detection never has to guess the filename
+        inst_set(g_dl.id,g_dl.slug,g_dl.name,finalpath);   // remember id->slug/name/path: reliable detection + offline library
     }
     scan_downloads();
     refresh_installed(); rebuild_view();   // a game may have just become installed -> update badge + any installed filter
@@ -2985,6 +3021,7 @@ int main(int argc, char**argv){
     if(strcmp(g_seenver,ROMM_VER)!=0){ g_changelog=1; g_cl_first=1; g_cl_scroll=0; }   // first launch of a new version
     Mode lmode=MODE_PLATFORMS; int psel=0, gsel=0, dsel=0, ssel=0, bsel=0, rasel=0, pssel=0, emusel=0, svsel=0;
     if(g_host[0]&&g_user[0]&&load_platforms()>0){ g_tab=0; lmode=MODE_PLATFORMS; }
+    else if(g_host[0]&&g_user[0]&&build_offline_library()>0){ g_tab=0; lmode=MODE_LIST; }   // server unreachable: show downloaded games
     else g_tab=2;   // no server/login yet -> start on Settings
 
     while(appletMainLoop()){
@@ -3031,7 +3068,7 @@ int main(int argc, char**argv){
             g_fb.active=0; g_cp.active=0; g_subscreen=SUB_MAIN; changelog_dismiss();
             if(lmode==MODE_DETAIL) lmode=MODE_LIST;
             if(th!=g_tab){ g_tab=th; if(g_tab==1)scan_downloads();
-                if(g_tab==0&&g_nplat==0&&g_host[0]&&g_user[0]&&load_platforms()>0)lmode=MODE_PLATFORMS; }
+                if(g_tab==0&&g_nplat==0&&g_host[0]&&g_user[0]){ if(load_platforms()>0)lmode=MODE_PLATFORMS; else if(build_offline_library()>0)lmode=MODE_LIST; } }
             g_tap=0;
         } }
 
@@ -3044,7 +3081,7 @@ int main(int argc, char**argv){
             if(k&HidNpadButton_R)nt=(g_tab+1)%3; else if(k&HidNpadButton_L)nt=(g_tab+2)%3;
             if(nt!=g_tab){ if(lmode==MODE_DETAIL)lmode=MODE_LIST; g_subscreen=SUB_MAIN; changelog_dismiss(); g_tab=nt;
                 if(g_tab==1)scan_downloads();
-                if(g_tab==0&&g_nplat==0&&g_host[0]&&g_user[0]&&load_platforms()>0)lmode=MODE_PLATFORMS;
+                if(g_tab==0&&g_nplat==0&&g_host[0]&&g_user[0]){ if(load_platforms()>0)lmode=MODE_PLATFORMS; else if(build_offline_library()>0)lmode=MODE_LIST; }
             }
         }
 
@@ -3127,7 +3164,7 @@ int main(int argc, char**argv){
                 if((k&HidNpadButton_StickR) && g_nview>0 && gsel>=0 && gsel<g_nview) launch_game(&g_games[g_vidx[gsel]]);  // RS: launch straight away
                 if((k&HidNpadButton_A) && g_nview>0){ lmode=MODE_DETAIL;
                     bsel=(gsel>=0&&gsel<g_nview&&g_games[g_vidx[gsel]].installed)?D_PLAY:D_DOWNLOAD; g_detail_open_t=now_sec(); }
-                if(k&HidNpadButton_B){ lmode=MODE_PLATFORMS; }
+                if(k&HidNpadButton_B){ if(g_cur_pid!=-1) lmode=MODE_PLATFORMS; }   // offline flat list (-1) has no systems screen to go back to
                 if(g_view) draw_list_text(gsel); else draw_list(gsel);
             } else {  // MODE_DETAIL — navigable buttons: Download / Open in emulator + full-width Delete
                 if(gsel<0||gsel>=g_nview){ lmode=MODE_LIST; }   // the view shifted under us (e.g. a filter hid this game)

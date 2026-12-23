@@ -23,7 +23,7 @@ INCLUDES	:=	include
 # Homebrew metadata (shown in the homebrew menu)
 APP_TITLE	:=	romM2NX
 APP_AUTHOR	:=	porkchopkiller
-APP_VERSION	:=	1.05
+APP_VERSION	:=	1.06
 
 # 256x256 JPEG shown as the app tile in the homebrew menu.
 ICON		:=	icon.jpg
