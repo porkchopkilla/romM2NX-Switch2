@@ -56,7 +56,7 @@
 #define TXT_R 0.92f
 #define TXT_G 0.93f
 #define TXT_B 0.96f
-#define ROMM_VER "1.03"
+#define ROMM_VER "1.04"
 // Save / save-state sync UI. 1 = include it (beta channel). 0 = omit the game-menu
 // Upload/Download save & state buttons and their settings rows (main 1.03 release).
 // The Makefile can override this with -DROMM_SAVESYNC=0.
@@ -852,6 +852,21 @@ static void footer(const char*hints){
     rect(0,g_h-48,g_w,48,PANEL_R,PANEL_G,PANEL_B,1.0f);
     text(&g_font,40,g_h-18,hints,g_w-80,DIM_R,DIM_G,DIM_B,1.0f);
 }
+// SD free-space string, cached and refreshed at most every few seconds (statvfs isn't free).
+static void sd_free(char*out,int osz);        // defined later
+static char g_sdfree_str[64]="";
+static double g_sdfree_next=0;
+static void sdfree_refresh(void){ if(now_sec()>=g_sdfree_next){ sd_free(g_sdfree_str,sizeof(g_sdfree_str)); g_sdfree_next=now_sec()+5.0; } }
+// Footer that also shows SD free space, right-aligned in the accent colour (as on the
+// Missing downloads screen). Hints keep the left, with room reserved so the two never overlap.
+static void footer_sd(const char*hints){
+    rect(0,g_h-48,g_w,48,PANEL_R,PANEL_G,PANEL_B,1.0f);
+    sdfree_refresh();
+    float fw = g_sdfree_str[0] ? text_w(&g_font,g_sdfree_str) : 0;
+    if(g_sdfree_str[0]) text(&g_font,g_w-40-fw,g_h-18,g_sdfree_str,0,g_acc[0],g_acc[1],g_acc[2],1.0f);
+    float hw = g_w-80 - (fw>0 ? fw+24 : 0); if(hw<120) hw=120;
+    text(&g_font,40,g_h-18,hints,hw,DIM_R,DIM_G,DIM_B,1.0f);
+}
 
 
 static int visible_rows(void){ return (int)((g_h-74-48-10) / 46); }
@@ -883,7 +898,7 @@ static void draw_list(int sel){
     g_grid_px += (target-g_grid_px)*0.30f; if(fabsf(target-g_grid_px)<0.5f) g_grid_px=target;
     char sub[128]; lib_subtitle(sub,sizeof(sub));
     frame_begin(); topbar(sub);
-    if(g_nview==0){ draw_empty_library(); footer(lib_hints()); draw_toast(); frame_end(); return; }
+    if(g_nview==0){ draw_empty_library(); footer_sd(lib_hints()); draw_toast(); frame_end(); return; }
     float viewbot=g_h-48; int scy=(int)(g_h-viewbot), sch=(int)(viewbot-top); if(sch<0)sch=0;
     for(int v=0;v<g_nview;v++){ int r=v/cols,c=v%cols;
         float cx=marginx+c*cellw+10; float cy=top+r*cellh-g_grid_px; Game*g=&g_games[g_vidx[v]];
@@ -911,7 +926,7 @@ static void draw_list(int sel){
         if(g_qcount>0) snprintf(fs,sizeof(fs),"Downloading %s  %d%%   (+%d queued)",g_dl.name,pct,g_qcount);
         else snprintf(fs,sizeof(fs),"Downloading %s  %d%%   (Downloads tab)",g_dl.name,pct);
         footer(fs); }
-    else footer(lib_hints());
+    else footer_sd(lib_hints());
     draw_toast();
     frame_end();
     // lazily load one visible cover per frame so the UI stays responsive
@@ -932,7 +947,7 @@ static void draw_list_text(int sel){
     frame_begin();
     if(sel>=0 && sel<g_nview) draw_cover_bg(&g_games[g_vidx[sel]]);   // foggy backdrop of the selected cover
     topbar(sub);
-    if(g_nview==0){ draw_empty_library(); footer(lib_hints()); draw_toast(); frame_end(); return; }
+    if(g_nview==0){ draw_empty_library(); footer_sd(lib_hints()); draw_toast(); frame_end(); return; }
     float thumbw=46, thumbh=thumbw*1.35f;
     for(int v=scroll;v<g_nview && v<scroll+vis;v++){ Game*g=&g_games[g_vidx[v]];
         float ry=top+(v-scroll)*rowh;
@@ -950,7 +965,7 @@ static void draw_list_text(int sel){
     }
     if(g_dl.active){ char fs[200]; int pct=g_dl.total>0?(int)(100.0*(double)g_dl.done/g_dl.total):0;
         snprintf(fs,sizeof(fs),"Downloading %s  %d%%",g_dl.name,pct); footer(fs); }
-    else footer(lib_hints());
+    else footer_sd(lib_hints());
     draw_toast();
     frame_end();
     for(int v=scroll;v<g_nview && v<scroll+vis;v++) if(g_games[g_vidx[v]].cover_state==0){ load_cover(&g_games[g_vidx[v]]); break; }
@@ -1100,7 +1115,7 @@ static void draw_detail(int sel,int bsel){
     // --- description panel, to the right of the buttons (auto-scrolls if long) ---
     float dx=ix0+bw+24; float dw2=g_w-dx-40; if(dw2>120){ float dpy=r0y-24, dph=(g_h-48)-dpy-24; draw_desc(g,dx,dpy,dw2,dph,g_detail_open_t); }
 
-    footer("D-pad / touch   A select   B back   L/R tabs");
+    footer_sd("D-pad / touch   A select   B back   L/R tabs");
     draw_toast();
     frame_end();
 }
@@ -1287,8 +1302,8 @@ static void draw_downloads(int sel){
         text(&g_font,44,base,g_dlf[i],g_w-80-szw,(i==sel)?g_on[0]:TXT_R,(i==sel)?g_on[1]:TXT_G,(i==sel)?g_on[2]:TXT_B,1.0f);
         if(sz[0]) text(&g_font,g_w-28-text_w(&g_font,sz),base,sz,0,(i==sel)?g_on[0]:DIM_R,(i==sel)?g_on[1]:DIM_G,(i==sel)?g_on[2]:DIM_B,1.0f);
     }
-    footer(g_ndlf>0 ? "Up/Down scroll   Minus delete file   Y clear queue   L/R tabs   + exit"
-                    : "L/R switch tab   Up/Down scroll   + exit");
+    footer_sd(g_ndlf>0 ? "Up/Down   Minus delete   Y clear queue   L/R tabs   + exit"
+                       : "L/R switch tab   Up/Down scroll   + exit");
     frame_end();
 }
 
@@ -1357,6 +1372,13 @@ static void hover_tip(int key,const char*desc){
 static const char* CHANGELOG =
 "romM2NX  -  what's new\n"
 "\n"
+"1.04\n"
+"- IMPORTANT fix: deleting a download from the Downloads tab (Minus) now asks for\n"
+"  a second press to confirm, so a stray press can't wipe a game off your SD card.\n"
+"  The game-screen Delete already worked this way.\n"
+"- SD card free space now shows on the library, systems and Downloads screens,\n"
+"  not just Missing downloads.\n"
+"~~~\n"
 "1.03\n"
 "- Boot straight into a game: press RS in the library, or Open in emulator. RetroArch\n"
 "  chain-loads the right core; SW2PS2 boots via its launch.json; per-emulator\n"
@@ -2381,6 +2403,9 @@ static void apply_update_and_restart(void){
 }
 // Delete a game's downloaded ROM from the SD card (two-press confirm from the detail screen).
 static double g_del_confirm_until=0;
+// Downloads-tab Minus delete: same two-press confirm, remembering which row was armed.
+static double g_dlf_confirm_until=0;
+static int    g_dlf_confirm_idx=-1;
 static void delete_game(const Game*g){
     char rom[700]; if(!game_local_path(g,rom,sizeof(rom))){ toast("Nothing to delete - not downloaded"); return; }
     if(remove(rom)==0){ char m[260]; const char*bn=strrchr(rom,'/'); bn=bn?bn+1:rom; snprintf(m,sizeof(m),"Deleted: %s",bn); toast(m); logline("deleted %s",rom); }
@@ -3097,16 +3122,24 @@ int main(int argc, char**argv){
             { int top=(g_dl.active||g_dl.state==2||g_dl.state==3)?200:90;
               int th=list_row_hit((float)top,42,g_dl_scroll,g_ndlf); if(th>=0){ dsel=th; g_tap=0; } }
             { int s=consume_drag(42); if(s){ dsel-=s; if(dsel<0)dsel=0; else if(dsel>g_ndlf-1)dsel=g_ndlf-1; } }
-            if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(dsel<g_ndlf-1)dsel++; }
-            if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(dsel>0)dsel--; }
+            if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(dsel<g_ndlf-1)dsel++; g_dlf_confirm_until=0; }
+            if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(dsel>0)dsel--; g_dlf_confirm_until=0; }
             if(k&HidNpadButton_Y && g_qcount>0){ clear_queue(); toast("Queue cleared"); }   // Y: drop everything still waiting
-            if(k&HidNpadButton_Minus && dsel>=0 && dsel<g_ndlf){      // Minus: delete the selected downloaded file
-                char p[256]; snprintf(p,sizeof(p),"%s/%s",g_dl_base,g_dlf[dsel]);
-                if(remove(p)==0){
-                    for(int i=dsel;i<g_ndlf-1;i++){ copy_field(g_dlf[i],sizeof(g_dlf[i]),g_dlf[i+1]); g_dlfsz[i]=g_dlfsz[i+1]; }
-                    g_ndlf--; if(dsel>g_ndlf-1)dsel=g_ndlf-1; if(dsel<0)dsel=0;
-                    refresh_installed(); toast("Deleted");
-                } else toast("Delete failed");
+            if(k&HidNpadButton_Minus && dsel>=0 && dsel<g_ndlf){      // Minus: delete the selected file - TWO presses
+                if(now_sec()<g_dlf_confirm_until && g_dlf_confirm_idx==dsel){   // second press within the window: delete
+                    g_dlf_confirm_until=0; g_dlf_confirm_idx=-1;
+                    char p[256]; snprintf(p,sizeof(p),"%s/%s",g_dl_base,g_dlf[dsel]);
+                    if(remove(p)==0){
+                        for(int i=dsel;i<g_ndlf-1;i++){ copy_field(g_dlf[i],sizeof(g_dlf[i]),g_dlf[i+1]); g_dlfsz[i]=g_dlfsz[i+1]; }
+                        g_ndlf--; if(dsel>g_ndlf-1)dsel=g_ndlf-1; if(dsel<0)dsel=0;
+                        refresh_installed(); toast("Deleted from SD card");
+                    } else toast("Delete failed");
+                } else {                                                        // first press: arm + warn, nothing deleted yet
+                    g_dlf_confirm_until=now_sec()+4.0; g_dlf_confirm_idx=dsel;
+                    const char*bn=strrchr(g_dlf[dsel],'/'); bn=bn?bn+1:g_dlf[dsel];
+                    char m[220]; snprintf(m,sizeof(m),"Delete \"%s\" from the SD card? Press Minus again to confirm",bn);
+                    toast(m);
+                }
             }
             if(dsel>g_ndlf-1)dsel=g_ndlf-1; if(dsel<0)dsel=0;
             draw_downloads(dsel);

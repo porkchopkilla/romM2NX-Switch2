@@ -2,7 +2,7 @@
 
 A native [RomM](https://github.com/rommapp/romm) client for the jailbroken **Nintendo Switch 2** (kaiHEN / Ounce homebrew). Browse your self-hosted RomM library on the console, download games straight to the SD card, and hand them off to your emulators from one place and yes, this works with your own switch 2 .nup files stored on your server.
 
-> **Status:** stable — **v1.03**.
+> **Status:** stable — **v1.04**.
 
 ---
 
@@ -24,6 +24,7 @@ Please don't use it, or open issues/requests, for piracy. This project won't add
 - **Fast downloads** straight to the SD card — multi-stream chunked transfers, a download queue that skips duplicates and games you already have, live progress and file size, and an installed ✓ badge. Files are written as `.part` and renamed only when complete, so an interrupted download is never mistaken for an installed game. On the **Downloads** tab, *Minus* deletes a file and *Y* clears the queue.
 - **Launch straight into a game** — press **RS** in the library (or *Open in emulator*) and the game boots directly: RetroArch chain-loads the matching core, SW2PS2 boots through its `launch.json`, and anything else is handed the ROM. Each emulator has a **Launch into** setting (the game, or the emulator's own menu) for launchers that can't boot a title directly. Routing follows the **assigned consoles** you've given each emulator (see below).
 - **Find what's missing** — *Settings → Missing downloads* scans every system for games on the server that aren't on your SD card yet, with per-system counts, sizes and free space, and queues one, a whole system, or everything.
+- **SD free space, always in view** — shown in the corner of the library, systems, Downloads and Missing-downloads screens. Deleting a download (Minus on the Downloads tab, or Delete on the game screen) always needs a second press to confirm, so nothing is erased by accident.
 - **Search, filter & sort** — in a system press **X** to search it (or *Search all systems* from the systems list); **ZL** filters by installed state and **ZR** sorts. Search runs on the server, so it's fast on big libraries, and accented titles match their plain spelling.
 - **Add your own emulators** — a fresh install comes with RetroArch; add any other homebrew emulator yourself (Dolphin, PPSSPP, SW2PS2, a Switch `.nup` launcher, etc.) through *Settings → Emulator settings → Add a new emulator*. Each gets its own launch path, folders, and assigned consoles.
 - **Automatic file routing** — when an emulator has a Games/ISO folder set, downloads for its assigned consoles are moved there automatically (e.g. PSP ISOs into PPSSPP's folder) so the emulator can see them.
