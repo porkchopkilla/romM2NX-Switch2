@@ -56,7 +56,13 @@
 #define TXT_R 0.92f
 #define TXT_G 0.93f
 #define TXT_B 0.96f
-#define ROMM_VER "1.02"
+#define ROMM_VER "1.03"
+// Save / save-state sync UI. 1 = include it (beta channel). 0 = omit the game-menu
+// Upload/Download save & state buttons and their settings rows (main 1.03 release).
+// The Makefile can override this with -DROMM_SAVESYNC=0.
+#ifndef ROMM_SAVESYNC
+#define ROMM_SAVESYNC 0
+#endif
 #define DIM_R 0.55f
 #define DIM_G 0.58f
 #define DIM_B 0.66f
@@ -68,13 +74,25 @@ static unsigned char g_img[1<<20];   // 1 MB scratch for cover downloads
 
 typedef struct { int id; char name[128]; char platform[48]; char slug[32]; char path[256];
                  char cover[256]; GLuint tex; int texw, texh; int cover_state; int installed;
-                 char desc[768]; int desc_state; } Game;  // cover_state/desc_state: 0 untried,1 loaded,2 none
+                 char desc[768]; int desc_state; long size; } Game;  // cover_state/desc_state: 0 untried,1 loaded,2 none
 static Game g_games[MAX_GAMES];
 static int  g_ngames = 0;
 static int  g_total = 0;      // total games the server reports for this platform
 static int  g_offset = 0;     // next offset to request (lazy paging)
 static int  g_cur_pid = 0;    // current platform id
 static int  g_texcount = 0;   // loaded cover textures (capped by MAX_TEX)
+// ---- library view: search / sort / filter over g_games -----------------------
+// g_vidx maps on-screen positions -> indices into g_games; the library list and
+// its selection index (gsel) work in this view space, rebuilt by rebuild_view().
+static char g_search[64]  = "";  // current search term ("" = none); drives the server-side search query
+static char g_searchq[192]= "";  // the "&search_term=..." URL fragment built from g_search
+static int  g_sort   = 0;        // 0 = name A-Z, 1 = name Z-A, 2 = installed first
+static int  g_filter = 0;        // 0 = all, 1 = installed only, 2 = not installed
+static int  g_vidx[MAX_GAMES];
+static int  g_nview  = 0;
+static const char* SORT_NAMES[3]   = {"A-Z","Z-A","Installed first"};
+static const char* FILTER_NAMES[3] = {"All","Installed","Not installed"};
+static void rebuild_view(void);   // defined below; called after each load
 
 #define NTHEMES 15
 // the first five keep their old slots so a saved theme index still means the same color
@@ -106,7 +124,8 @@ static char  g_ra_consoles[CONSOLE_CSV]  = "";
 // the user adds them from Settings > Emulator settings > Add a new emulator.
 #define MAX_CUST 16
 typedef struct { char name[32], nro[256], games[256], sav[256], sta[256];
-                 char consoles[CONSOLE_CSV], saveext[16], stateext[16]; } CustEmu;
+                 char consoles[CONSOLE_CSV], saveext[16], stateext[16];
+                 int idmode; int menu; } CustEmu;   // idmode: 0=name saves by filename,1=by disc/game id. menu: 1=launch to emulator menu, 0=boot the game
 static CustEmu g_cust[MAX_CUST];
 static int     g_ncust = 0;
 static int     g_cur_emu = 1;        // which custom emulator the config sub-screen is editing
@@ -121,7 +140,7 @@ static char  g_upd_url[512]  = "";    // download URL of that release's .nro ass
 static char  g_upd_tmp[600]  = "";    // temp path the new .nro downloads to, before the swap
 static double g_upd_now=0, g_upd_total=0;   // bytes for the download progress window
 static int   g_upd_state     = 0;     // 0 idle, 1 up-to-date, 2 available, 3 error, 4 downloading, 5 done, 6 downloaded-ready-to-restart
-enum { SUB_MAIN, SUB_EMU, SUB_RA, SUB_CUST, SUB_SERVER };   // Settings sub-screens (SUB_SERVER = server/login/downloads/updates)
+enum { SUB_MAIN, SUB_EMU, SUB_RA, SUB_CUST, SUB_SERVER, SUB_MISS, SUB_MISSG };   // Settings sub-screens (SUB_MISS/SUB_MISSG = missing downloads)
 static int   g_subscreen = SUB_MAIN;
 // Touchscreen. A quick press+release (no drag) is a tap; a drag scrolls. Last-frame
 // scroll offsets are shared with the draw code so taps hit what's actually on screen.
@@ -145,7 +164,7 @@ static double now_sec(void);                 // defined later; used by the UI fo
 typedef struct { int active, sock, state; FILE*f; long done, total; char name[128]; char slug[32]; char fname[256];
                  long rate_last_bytes; double rate_last_t; float rate; } DL; // name=display, fname=on-disk file; state: 1 active,2 done,3 fail
 static DL g_dl = { .sock=-1 };
-#define MAX_QUEUE 64
+#define MAX_QUEUE 512
 typedef struct { int id; char name[128]; char slug[32]; } QItem;
 static QItem g_queue[MAX_QUEUE]; static int g_qhead=0, g_qcount=0;
 
@@ -207,6 +226,9 @@ static const char* emu_sta(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].sta : g
 static const char* emu_playlist(int e){ return (e>=1&&e<=g_ncust)?"" : g_ra_dir; }
 static const char* emu_saveext(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].saveext : ".srm"; }
 static const char* emu_stateext(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].stateext : ".state"; }
+// Save-naming mode: 0 = by ROM filename (RetroArch, SW2 family, Dolphin, melonDS), 1 = by disc/game id (PPSSPP).
+static int emu_idmode(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].idmode : 0; }   // RetroArch = filename
+static int emu_menu(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].menu : 0; }        // 0 = boot into the game
 static const char* emu_games(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].games : ""; }
 // The nth comma-separated entry of a CSV set (0-based). 1 on success.
 static int csv_nth(const char*csv,int idx,char*out,int osz){
@@ -276,8 +298,8 @@ static void save_config(void){ FILE*f=fopen(CONFIG_PATH,"w"); if(!f)return;
             g_ra_consoles,g_ra_exts,g_seenver,g_theme,g_beta,g_ncust);
     for(int i=0;i<g_ncust;i++){ CustEmu*c=&g_cust[i];
         fprintf(f,"cust%d_name=%s\ncust%d_nro=%s\ncust%d_games=%s\ncust%d_sav=%s\ncust%d_sta=%s\n"
-                  "cust%d_consoles=%s\ncust%d_saveext=%s\ncust%d_stateext=%s\n",
-            i,c->name, i,c->nro, i,c->games, i,c->sav, i,c->sta, i,c->consoles, i,c->saveext, i,c->stateext); }
+                  "cust%d_consoles=%s\ncust%d_saveext=%s\ncust%d_stateext=%s\ncust%d_idmode=%d\ncust%d_menu=%d\n",
+            i,c->name, i,c->nro, i,c->games, i,c->sav, i,c->sta, i,c->consoles, i,c->saveext, i,c->stateext, i,c->idmode, i,c->menu); }
     fclose(f); }
 static void load_config(void){
     FILE*f=fopen(CONFIG_PATH,"r"); if(!f){apply_theme();return;} char line[320];
@@ -312,6 +334,8 @@ static void load_config(void){
                 else if(!strcmp(fld,"consoles"))copy_field(c->consoles,sizeof(c->consoles),v);
                 else if(!strcmp(fld,"saveext"))copy_field(c->saveext,sizeof(c->saveext),v);
                 else if(!strcmp(fld,"stateext"))copy_field(c->stateext,sizeof(c->stateext),v);
+                else if(!strcmp(fld,"idmode"))c->idmode=atoi(v)?1:0;
+                else if(!strcmp(fld,"menu"))c->menu=atoi(v)?1:0;
             }
         }
         // legacy keys (pre-0.10): fold SW2PS2/PPSSPP into custom emulators on first load
@@ -333,8 +357,8 @@ static void load_config(void){
         else if(!strcmp(k,"pspplaylists")){ seen_psp=1; }
     } fclose(f);
     if(!newfmt){   // migrate: an existing SW2PS2/PPSSPP setup becomes the first two custom emulators
-        if(seen_ps2 && g_ncust<MAX_CUST){ copy_field(mps2.name,sizeof(mps2.name),"SW2PS2"); g_cust[g_ncust++]=mps2; }
-        if(seen_psp && g_ncust<MAX_CUST){ copy_field(mpsp.name,sizeof(mpsp.name),"PPSSPP"); g_cust[g_ncust++]=mpsp; }
+        if(seen_ps2 && g_ncust<MAX_CUST){ copy_field(mps2.name,sizeof(mps2.name),"SW2PS2"); mps2.idmode=0; g_cust[g_ncust++]=mps2; }   // SW2PS2 names by filename
+        if(seen_psp && g_ncust<MAX_CUST){ copy_field(mpsp.name,sizeof(mpsp.name),"PPSSPP"); mpsp.idmode=1; g_cust[g_ncust++]=mpsp; }   // PPSSPP names by disc id
     }
     apply_theme();
 }
@@ -413,6 +437,7 @@ static int http_post_file(const char*host,const char*port,const char*path,const 
 }
 
 typedef void (*ProgCb)(const char*name,long done,long total);
+static void fat_safe_name(char*s);   // defined below; used by the single-stream downloader too
 
 static long http_download(const char*host,const char*port,const char*path,const char*auth,
                           const char*save_dir,const char*fallback,const char*dlname,ProgCb cb){
@@ -429,7 +454,7 @@ static long http_download(const char*host,const char*port,const char*path,const 
     if(cd){ const char*fn=ci_find(cd,"filename="); if(fn){ fn+=strlen("filename="); if(*fn=='"')fn++; int j=0;
         while(*fn&&*fn!='"'&&*fn!=';'&&*fn!='\r'&&*fn!='\n'&&j<(int)sizeof(fname)-1) fname[j++]=*fn++; fname[j]=0; } }
     if(!fname[0])copy_field(fname,sizeof(fname),fallback); url_decode(fname);
-    for(char*q=fname;*q;q++) if(*q=='/'||*q=='\\')*q='_'; if(!fname[0])copy_field(fname,sizeof(fname),"download.bin");
+    fat_safe_name(fname); if(!fname[0])copy_field(fname,sizeof(fname),"download.bin");
     char full[384]; snprintf(full,sizeof(full),"%s/%s",save_dir,fname);
     FILE*out=fopen(full,"wb"); if(!out){logline("cannot open %s",full); close(sock); return -1;}
     logline("saving as %s",fname);
@@ -456,6 +481,7 @@ static void reset_games(void){
     g_ngames=0; g_total=0; g_offset=0; g_texcount=0;
 }
 // Append one page of games to g_games (does not reset). Returns # added, or -1 on error.
+static void fold_ascii(char*dst,size_t n,const char*src);   // defined below; accent-folds display names
 static int parse_append(const char*body){
     cJSON*root=cJSON_Parse(body); if(!root)return -1;
     cJSON*items=cJSON_GetObjectItemCaseSensitive(root,"items"); if(!cJSON_IsArray(items)){cJSON_Delete(root);return -1;}
@@ -466,11 +492,12 @@ static int parse_append(const char*body){
              *jplat=cJSON_GetObjectItem(it,"platform_display_name"),*jpath=cJSON_GetObjectItem(it,"full_path");
         Game*g=&g_games[g_ngames]; g->id=cJSON_IsNumber(jid)?jid->valueint:0;
         const char*nm=(cJSON_IsString(jname)&&jname->valuestring[0])?jname->valuestring:(cJSON_IsString(jfs)?jfs->valuestring:"(unknown)");
-        copy_field(g->name,sizeof(g->name),nm);
+        fold_ascii(g->name,sizeof(g->name),nm);   // é -> e etc. so names render and match cleanly
         copy_field(g->platform,sizeof(g->platform),cJSON_IsString(jplat)?jplat->valuestring:"?");
         cJSON*jslug=cJSON_GetObjectItem(it,"platform_slug");
         copy_field(g->slug,sizeof(g->slug),cJSON_IsString(jslug)?jslug->valuestring:"");
         copy_field(g->path,sizeof(g->path),cJSON_IsString(jpath)?jpath->valuestring:"");
+        cJSON*jsz=cJSON_GetObjectItem(it,"fs_size_bytes"); g->size=cJSON_IsNumber(jsz)?(long)jsz->valuedouble:0;
         cJSON*jcov=cJSON_GetObjectItem(it,"path_cover_small");
         copy_field(g->cover,sizeof(g->cover),cJSON_IsString(jcov)?jcov->valuestring:"");
         char*qm=strchr(g->cover,'?'); if(qm)*qm=0;   // drop ?ts= cache-buster
@@ -484,6 +511,55 @@ static int parse_append(const char*body){
     cJSON_Delete(root); return added;
 }
 static int parse_games(const char*body){ reset_games(); return parse_append(body); }
+// Accent-fold a UTF-8 display name to ASCII (é->e, ñ->n, ...) so it renders in the bitmap
+// font and matches cleanly. Keeps the original if nothing was foldable.
+static void fold_ascii(char*dst,size_t n,const char*src){
+    size_t o=0; const unsigned char*p=(const unsigned char*)src;
+    while(*p&&o+1<n){
+        unsigned c; int len=1;
+        if(p[0]<0x80){ c=p[0]; len=1; }
+        else if((p[0]&0xE0)==0xC0&&p[1]){ c=((p[0]&0x1F)<<6)|(p[1]&0x3F); len=2; }
+        else if((p[0]&0xF0)==0xE0&&p[1]&&p[2]){ c=((p[0]&0x0F)<<12)|((p[1]&0x3F)<<6)|(p[2]&0x3F); len=3; }
+        else if((p[0]&0xF8)==0xF0&&p[1]&&p[2]&&p[3]){ c=((p[0]&0x07)<<18)|((p[1]&0x3F)<<12)|((p[2]&0x3F)<<6)|(p[3]&0x3F); len=4; }
+        else { p++; continue; }
+        p+=len;
+        char r=0;
+        if(c<0x80) r=(char)c;
+        else if(c>=0xC0&&c<=0xC5) r='A'; else if(c==0xC7) r='C';
+        else if(c>=0xC8&&c<=0xCB) r='E'; else if(c>=0xCC&&c<=0xCF) r='I';
+        else if(c==0xD0) r='D'; else if(c==0xD1) r='N';
+        else if(c>=0xD2&&c<=0xD6) r='O'; else if(c==0xD8) r='O';
+        else if(c>=0xD9&&c<=0xDC) r='U'; else if(c==0xDD) r='Y';
+        else if(c>=0xE0&&c<=0xE5) r='a'; else if(c==0xE7) r='c';
+        else if(c>=0xE8&&c<=0xEB) r='e'; else if(c>=0xEC&&c<=0xEF) r='i';
+        else if(c==0xF0) r='d'; else if(c==0xF1) r='n';
+        else if(c>=0xF2&&c<=0xF6) r='o'; else if(c==0xF8) r='o';
+        else if(c>=0xF9&&c<=0xFC) r='u'; else if(c==0xFD||c==0xFF) r='y';
+        else if(c==0x100||c==0x101) r='a'; else if(c==0x112||c==0x113) r='e';
+        else if(c==0x118||c==0x119) r='i'; else if(c==0x14C||c==0x14D) r='o';
+        else if(c==0x150||c==0x151) r='o'; else if(c==0x154||c==0x155) r='r';
+        else if(c==0x16A||c==0x16B) r='u'; else if(c==0x170||c==0x171) r='u';
+        if(r&&o+1<n) dst[o++]=r;
+    }
+    dst[o]=0;
+    if(!o){ copy_field(dst,n,src); }        // nothing foldable - keep the original
+}
+// Build the "&search_term=..." URL fragment from g_search (minimal percent-encoding).
+static void build_searchq(void){
+    char enc[128]; size_t o=0;
+    for(const char*q=g_search; *q && o<sizeof(enc)-6; q++){
+        unsigned char c=(unsigned char)*q;
+        if(c=='%'){enc[o++]='%';enc[o++]='2';enc[o++]='5';}
+        else if(c==' '){enc[o++]='%';enc[o++]='2';enc[o++]='0';}
+        else if(c=='&'){enc[o++]='%';enc[o++]='2';enc[o++]='6';}
+        else if(c=='#'){enc[o++]='%';enc[o++]='2';enc[o++]='3';}
+        else if(c=='?'){enc[o++]='%';enc[o++]='3';enc[o++]='F';}
+        else enc[o++]=c;
+    }
+    enc[o]=0;
+    if(enc[0]) snprintf(g_searchq,sizeof(g_searchq),"&search_term=%s",enc);
+    else g_searchq[0]=0;
+}
 static void make_auth(char*auth,int size){ char c[132]; snprintf(c,sizeof(c),"%s:%s",g_user,g_pass); char b[256]; base64_encode(c,b,sizeof(b)); snprintf(auth,size,"Authorization: Basic %s\r\n",b); }
 // Ping the RomM server (/api/heartbeat is public). Returns 1 if reachable with HTTP 200.
 // Fills g_conn_result with a human-readable outcome either way.
@@ -500,7 +576,7 @@ static int load_games(void){
     if(g_host[0]==0){logline("Set server first"); return -1;}
     if(g_user[0]==0){ if(!ask("RomM username",0,g_user,sizeof(g_user)))return -1; if(!ask("RomM password",1,g_pass,sizeof(g_pass))){g_user[0]=0;return -1;} }
     char auth[320]; make_auth(auth,sizeof(auth)); logline("Loading games from %s:%s",g_host,g_port);
-    char path[64]; snprintf(path,sizeof(path),"/api/roms?limit=%d&offset=0",PAGE_LIMIT);
+    char path[224]; snprintf(path,sizeof(path),"/api/roms?limit=%d&offset=0%s",PAGE_LIMIT,g_searchq);
     int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0){logline("no reply"); return -1;}
     if(!status_is_200(g_resp)){ logline("login/perm problem - clearing"); g_user[0]=0; g_pass[0]=0; return -1; }
     char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
@@ -531,25 +607,60 @@ static int load_platforms(void){
 static int load_games_for_platform(int pid, const char*pname){
     reset_games(); g_cur_pid=pid; copy_field(g_cur_platform,sizeof(g_cur_platform),pname?pname:"");
     char auth[320]; make_auth(auth,sizeof(auth));
-    char path[96]; snprintf(path,sizeof(path),"/api/roms?platform_ids=%d&limit=%d&offset=0",pid,PAGE_LIMIT);
+    char path[224]; snprintf(path,sizeof(path),"/api/roms?platform_ids=%d&limit=%d&offset=0%s",pid,PAGE_LIMIT,g_searchq);
     logline("Loading platform %d (%s)",pid,pname?pname:"");
     int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0){logline("no reply"); return -1;}
     if(!status_is_200(g_resp)){logline("roms not 200"); return -1;}
     char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
     int added=parse_append(body); if(added<0){logline("parse failed"); return -1;}
-    g_offset=g_ngames; logline("Loaded %d of %d games",g_ngames,g_total); return g_ngames;
+    g_offset=g_ngames; rebuild_view();   // search is applied server-side via g_searchq; build filter/sort view
+    logline("Loaded %d of %d games",g_ngames,g_total); return g_ngames;
+}
+// Search the whole library (all platforms) via the server-side search term.
+static int load_search_all(void){
+    reset_games(); g_cur_pid=0; copy_field(g_cur_platform,sizeof(g_cur_platform),"Search");
+    char auth[320]; make_auth(auth,sizeof(auth));
+    char path[224]; snprintf(path,sizeof(path),"/api/roms?limit=%d&offset=0%s",PAGE_LIMIT,g_searchq);
+    logline("Search all: %s",g_search);
+    int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0){logline("no reply (search)"); return -1;}
+    if(!status_is_200(g_resp)){logline("search not 200"); return -1;}
+    char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
+    int added=parse_append(body); if(added<0){logline("parse failed"); return -1;}
+    g_offset=g_ngames; rebuild_view(); logline("Search: %d of %d games",g_ngames,g_total); return g_ngames;
 }
 
 // Fetch the next page for the current platform and append. Returns # added.
 static int load_more(void){
     if(g_ngames>=g_total || g_ngames>=MAX_GAMES) return 0;
     char auth[320]; make_auth(auth,sizeof(auth));
-    char path[96]; snprintf(path,sizeof(path),"/api/roms?platform_ids=%d&limit=%d&offset=%d",g_cur_pid,PAGE_LIMIT,g_offset);
+    char path[224];
+    if(g_cur_pid) snprintf(path,sizeof(path),"/api/roms?platform_ids=%d&limit=%d&offset=%d%s",g_cur_pid,PAGE_LIMIT,g_offset,g_searchq);
+    else          snprintf(path,sizeof(path),"/api/roms?limit=%d&offset=%d%s",PAGE_LIMIT,g_offset,g_searchq);
     int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0) return 0;
     if(!status_is_200(g_resp)) return 0;
     char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
-    int added=parse_append(body); if(added>0){ g_offset+=added; logline("Loaded more: %d of %d",g_ngames,g_total); }
+    int added=parse_append(body); if(added>0){ g_offset+=added; logline("Loaded more: %d of %d",g_ngames,g_total); rebuild_view(); }
     return added;
+}
+// Pull every remaining page for this platform, so search/sort/filter see the whole set.
+static void load_all_pages(void){ int guard=0; while(g_ngames<g_total && g_ngames<MAX_GAMES && guard<500){ if(load_more()<=0) break; guard++; } }
+
+static int vcmp(const void*a,const void*b){     // comparator over g_games indices
+    const Game*ga=&g_games[*(const int*)a], *gb=&g_games[*(const int*)b];
+    if(g_sort==2 && ga->installed!=gb->installed) return gb->installed - ga->installed;   // installed first
+    int c=strcasecmp(ga->name,gb->name); return g_sort==1 ? -c : c;
+}
+// Case-insensitive substring test (ASCII), avoiding a ctype.h dependency.
+// Rebuild g_vidx from g_games applying the installed filter, then sort.
+// (Search is done server-side via g_searchq, so g_games already holds only matching games.)
+static void rebuild_view(void){
+    g_nview=0;
+    for(int i=0;i<g_ngames;i++){
+        if(g_filter==1 && !g_games[i].installed) continue;
+        if(g_filter==2 &&  g_games[i].installed) continue;
+        g_vidx[g_nview++]=i;
+    }
+    if(g_nview>1) qsort(g_vidx,g_nview,sizeof(int),vcmp);
 }
 
 // ------------------------------------------------------------------ GLES UI
@@ -745,6 +856,21 @@ static void footer(const char*hints){
 
 static int visible_rows(void){ return (int)((g_h-74-48-10) / 46); }
 
+// Shared header/footer for both library views, showing count + sort/filter/search state.
+static void lib_subtitle(char*buf,int n){
+    int o=snprintf(buf,n,"%s   %d/%d   %s",g_cur_platform,g_nview,g_total,SORT_NAMES[g_sort]);
+    if(g_filter && o<n-2) o+=snprintf(buf+o,n-o,"   %s",FILTER_NAMES[g_filter]);
+    if(g_search[0] && o<n-2) snprintf(buf+o,n-o,"   \"%s\"",g_search);
+}
+static const char* lib_hints(void){ return "A open   RS launch   X search   ZL filter   ZR sort   Y view   B systems"; }
+// Centered message used when a search/filter leaves nothing to show.
+static void draw_empty_library(void){
+    const char*m = g_search[0] ? "No games match your search." : (g_filter==1?"No installed games here yet.":(g_filter==2?"Everything here is already installed.":"No games."));
+    text(&g_font, g_w*0.5f-text_w(&g_font,m)*0.5f, g_h*0.45f, m, g_w-80, DIM_R,DIM_G,DIM_B,1.0f);
+    const char*m2 = "X search   ZL filter   ZR sort";
+    text(&g_small, g_w*0.5f-text_w(&g_small,m2)*0.5f, g_h*0.45f+34, m2, g_w-80, DIM_R,DIM_G,DIM_B,1.0f);
+}
+
 static void draw_list(int sel){
     int cols=GRID_COLS; float marginx=40, top=92;
     float availw=g_w-2*marginx; float cellw=availw/cols;
@@ -755,11 +881,12 @@ static void draw_list(int sel){
     g_grid_scroll=scrollrow;
     float target=scrollrow*cellh;                               // ease the pixel offset toward the target row
     g_grid_px += (target-g_grid_px)*0.30f; if(fabsf(target-g_grid_px)<0.5f) g_grid_px=target;
-    char sub[96]; snprintf(sub,sizeof(sub),"%s   %d/%d games",g_cur_platform,g_ngames,g_total);
+    char sub[128]; lib_subtitle(sub,sizeof(sub));
     frame_begin(); topbar(sub);
+    if(g_nview==0){ draw_empty_library(); footer(lib_hints()); draw_toast(); frame_end(); return; }
     float viewbot=g_h-48; int scy=(int)(g_h-viewbot), sch=(int)(viewbot-top); if(sch<0)sch=0;
-    for(int i=0;i<g_ngames;i++){ int r=i/cols,c=i%cols;
-        float cx=marginx+c*cellw+10; float cy=top+r*cellh-g_grid_px; Game*g=&g_games[i];
+    for(int v=0;v<g_nview;v++){ int r=v/cols,c=v%cols;
+        float cx=marginx+c*cellw+10; float cy=top+r*cellh-g_grid_px; Game*g=&g_games[g_vidx[v]];
         if(cy+cellh<top-cellh || cy>viewbot) continue;          // cull rows fully outside the view
         glEnable(GL_SCISSOR_TEST); glScissor(0,scy,g_w,sch);    // (re)assert each item: text_scroll disables it
         if(g->cover_state==1&&g->tex){
@@ -769,14 +896,14 @@ static void draw_list(int sel){
             draw_image(cx+(coverw-dw)*0.5f, cy+(coverh-dh)*0.5f, dw, dh, g->tex);
         } else { rect(cx,cy,coverw,coverh,PANEL_R,PANEL_G,PANEL_B,1.0f);
                text(&g_font,cx+8,cy+coverh*0.5f,g->name,coverw-16,DIM_R,DIM_G,DIM_B,1.0f); }
-        if(i==sel){ float t=4;
+        if(v==sel){ float t=4;
             rect(cx-t,cy-t,coverw+2*t,t,g_acc[0],g_acc[1],g_acc[2],1);
             rect(cx-t,cy+coverh,coverw+2*t,t,g_acc[0],g_acc[1],g_acc[2],1);
             rect(cx-t,cy-t,t,coverh+2*t,g_acc[0],g_acc[1],g_acc[2],1);
             rect(cx+coverw,cy-t,t,coverh+2*t,g_acc[0],g_acc[1],g_acc[2],1); }
         if(g->installed) draw_installed_badge(cx,cy,coverw);    // green check for downloaded games
         float tb=cy+coverh+22;
-        if(i==sel) text_scroll(&g_font,cx,tb,coverw, cy+coverh+2,30, g->name, 1.0f,1.0f,1.0f,1.0f, now_sec());
+        if(v==sel) text_scroll(&g_font,cx,tb,coverw, cy+coverh+2,30, g->name, 1.0f,1.0f,1.0f,1.0f, now_sec());
         else       text(&g_font,cx,tb,g->name,coverw,TXT_R,TXT_G,TXT_B,1.0f);
     }
     glDisable(GL_SCISSOR_TEST);
@@ -784,12 +911,12 @@ static void draw_list(int sel){
         if(g_qcount>0) snprintf(fs,sizeof(fs),"Downloading %s  %d%%   (+%d queued)",g_dl.name,pct,g_qcount);
         else snprintf(fs,sizeof(fs),"Downloading %s  %d%%   (Downloads tab)",g_dl.name,pct);
         footer(fs); }
-    else footer("D-pad move   A open   B systems   Y list view   L/R tabs");
+    else footer(lib_hints());
     draw_toast();
     frame_end();
     // lazily load one visible cover per frame so the UI stays responsive
-    for(int r=scrollrow;r<scrollrow+visrows;r++) for(int c=0;c<cols;c++){ int i=r*cols+c;
-        if(i<g_ngames && g_games[i].cover_state==0){ load_cover(&g_games[i]); return; } }
+    for(int r=scrollrow;r<scrollrow+visrows;r++) for(int c=0;c<cols;c++){ int v=r*cols+c;
+        if(v<g_nview && g_games[g_vidx[v]].cover_state==0){ load_cover(&g_games[g_vidx[v]]); return; } }
 }
 
 // Alternate library view: a vertical text list with a small cover thumbnail per row.
@@ -801,14 +928,15 @@ static void draw_list_text(int sel){
     int vis=(int)((g_h-48-top)/rowh); if(vis<1)vis=1;
     int scroll=g_grid_scroll;
     if(sel<scroll)scroll=sel; if(sel>=scroll+vis)scroll=sel-vis+1; if(scroll<0)scroll=0; g_grid_scroll=scroll;
-    char sub[96]; snprintf(sub,sizeof(sub),"%s   %d/%d games",g_cur_platform,g_ngames,g_total);
+    char sub[128]; lib_subtitle(sub,sizeof(sub));
     frame_begin();
-    if(sel>=0 && sel<g_ngames) draw_cover_bg(&g_games[sel]);   // foggy backdrop of the selected cover
+    if(sel>=0 && sel<g_nview) draw_cover_bg(&g_games[g_vidx[sel]]);   // foggy backdrop of the selected cover
     topbar(sub);
+    if(g_nview==0){ draw_empty_library(); footer(lib_hints()); draw_toast(); frame_end(); return; }
     float thumbw=46, thumbh=thumbw*1.35f;
-    for(int i=scroll;i<g_ngames && i<scroll+vis;i++){ Game*g=&g_games[i];
-        float ry=top+(i-scroll)*rowh;
-        if(i==sel) rect(marginx-10,ry-2,g_w-2*marginx+20,rowh-6,g_acc[0],g_acc[1],g_acc[2],0.22f);
+    for(int v=scroll;v<g_nview && v<scroll+vis;v++){ Game*g=&g_games[g_vidx[v]];
+        float ry=top+(v-scroll)*rowh;
+        if(v==sel) rect(marginx-10,ry-2,g_w-2*marginx+20,rowh-6,g_acc[0],g_acc[1],g_acc[2],0.22f);
         float tx=marginx+4, ty=ry+3;
         if(g->cover_state==1&&g->tex){ rect(tx,ty,thumbw,thumbh,0.05f,0.05f,0.07f,1.0f);
             float iw=(float)g->texw,ih=(float)g->texh; if(iw<1)iw=1; if(ih<1)ih=1;
@@ -817,20 +945,20 @@ static void draw_list_text(int sel){
         } else rect(tx,ty,thumbw,thumbh,PANEL_R,PANEL_G,PANEL_B,1.0f);
         if(g->installed) draw_installed_badge(tx,ty,thumbw);
         float namex=tx+thumbw+18, namey=ry+rowh*0.5f+g_font.px*0.34f;
-        if(i==sel) text_scroll(&g_font,namex,namey,g_w-namex-marginx, ry, rowh-6, g->name,1.0f,1.0f,1.0f,1.0f, now_sec());
+        if(v==sel) text_scroll(&g_font,namex,namey,g_w-namex-marginx, ry, rowh-6, g->name,1.0f,1.0f,1.0f,1.0f, now_sec());
         else       text(&g_font,namex,namey,g->name,g_w-namex-marginx,TXT_R,TXT_G,TXT_B,1.0f);
     }
     if(g_dl.active){ char fs[200]; int pct=g_dl.total>0?(int)(100.0*(double)g_dl.done/g_dl.total):0;
         snprintf(fs,sizeof(fs),"Downloading %s  %d%%",g_dl.name,pct); footer(fs); }
-    else footer("D-pad move   A open   B systems   Y grid view   L/R tabs");
+    else footer(lib_hints());
     draw_toast();
     frame_end();
-    for(int i=scroll;i<g_ngames && i<scroll+vis;i++) if(g_games[i].cover_state==0){ load_cover(&g_games[i]); break; }
+    for(int v=scroll;v<g_nview && v<scroll+vis;v++) if(g_games[g_vidx[v]].cover_state==0){ load_cover(&g_games[g_vidx[v]]); break; }
 }
 static int list_text_hit(void){
     if(!g_tap) return -1; if(g_tapy<LV_TOP) return -1;
-    int rrel=(int)((g_tapy-LV_TOP)/LV_ROWH); int i=g_grid_scroll+rrel;
-    if(i<0||i>=g_ngames) return -1; return i;
+    int rrel=(int)((g_tapy-LV_TOP)/LV_ROWH); int v=g_grid_scroll+rrel;
+    if(v<0||v>=g_nview) return -1; return v;
 }
 
 // Soft, darkened wash of the cover filling the space between the top and bottom
@@ -867,7 +995,7 @@ static void draw_button(float x,float y,float w,float h,Font*base,int focused,in
 static int game_local_path(const Game*g,char*out,int osz);    // defined with the download helpers below
 
 // The detail screen's action buttons: a 2-col grid (0..5) then a full-width Delete (6).
-enum { D_DOWNLOAD, D_PLAY, D_DELETE, D_NBTN };
+enum { D_DOWNLOAD, D_PLAY, D_DELETE, D_SAVE_UP, D_SAVE_DN, D_STATE_UP, D_STATE_DN, D_NBTN };
 
 // Pull the full rom record once to get its IGDB summary, when the games list didn't include one.
 static void fetch_desc(Game*g){
@@ -958,6 +1086,16 @@ static void draw_detail(int sel,int bsel){
               rect(ix0-t,dy-t,t,dh+2*t,1,1,1,0.9f); rect(ix0+bw,dy-t,t,dh+2*t,1,1,1,0.9f); }
     float dt=have?1.0f:0.5f;
     text_fit_center(&g_font,&g_small,ix0+bw*0.5f,dy+dh*0.5f+g_font.px*0.34f,bw-18,"Delete download",dt,dt*0.92f,dt*0.92f,1.0f);
+
+#if ROMM_SAVESYNC
+    // --- save / save-state sync (2x2): upload/download each, enabled once a server+login is set ---
+    int sync_ok = g_host[0] && g_user[0];
+    float sh=56, s2y=dy+dh+gap, s3y=s2y+sh+gap;
+    draw_button(ix0, s2y, half,sh, &g_small, bsel==D_SAVE_UP,  sync_ok, "Upload save");
+    draw_button(cx2, s2y, half,sh, &g_small, bsel==D_SAVE_DN,  sync_ok, "Download save");
+    draw_button(ix0, s3y, half,sh, &g_small, bsel==D_STATE_UP, sync_ok, "Upload state");
+    draw_button(cx2, s3y, half,sh, &g_small, bsel==D_STATE_DN, sync_ok, "Download state");
+#endif
 
     // --- description panel, to the right of the buttons (auto-scrolls if long) ---
     float dx=ix0+bw+24; float dw2=g_w-dx-40; if(dw2>120){ float dpy=r0y-24, dph=(g_h-48)-dpy-24; draw_desc(g,dx,dpy,dw2,dph,g_detail_open_t); }
@@ -1149,7 +1287,8 @@ static void draw_downloads(int sel){
         text(&g_font,44,base,g_dlf[i],g_w-80-szw,(i==sel)?g_on[0]:TXT_R,(i==sel)?g_on[1]:TXT_G,(i==sel)?g_on[2]:TXT_B,1.0f);
         if(sz[0]) text(&g_font,g_w-28-text_w(&g_font,sz),base,sz,0,(i==sel)?g_on[0]:DIM_R,(i==sel)?g_on[1]:DIM_G,(i==sel)?g_on[2]:DIM_B,1.0f);
     }
-    footer("L/R switch tab   Up/Down scroll   + exit");
+    footer(g_ndlf>0 ? "Up/Down scroll   Minus delete file   Y clear queue   L/R tabs   + exit"
+                    : "L/R switch tab   Up/Down scroll   + exit");
     frame_end();
 }
 
@@ -1157,11 +1296,28 @@ static void draw_downloads(int sel){
 enum { FB_DLDIR, FB_RA_PLAYLIST, FB_RA_SAVES, FB_RA_STATES, FB_RA_NRO,
        FB_CUST_NRO, FB_CUST_GAMES, FB_CUST_SAVES, FB_CUST_STATES };   // custom-emulator targets use g_fb.emu
 // Main Settings screen (server/login/downloads moved into the Server setup submenu below).
-enum { S_SERVERSETUP, S_THEME, S_EMU, S_UPDATE, S_CHANGELOG, NSET };
+enum { S_SERVERSETUP, S_MISSING, S_THEME, S_EMU, S_UPDATE, S_CHANGELOG, NSET };
+// Missing-downloads scan state: per-system missing counts, and the game list for the drill-in screen.
+static int  g_nmiss=0, g_miss_total=0, g_miss_scanned=0;
+static struct { int pid, missing, total; long bytes; } g_miss[MAX_PLATFORMS];
+static int g_nmg=0;
+static struct { int id; char name[128]; char slug[32]; long size; } g_mg[1000];
 // Server setup submenu rows.
 enum { SV_SERVER, SV_USER, SV_PASS, SV_TEST, SV_DLDIR, SV_BETA, SV_CLEAR, NSVSET };
-enum { R_NRO, R_PLAYLIST, R_SAVES, R_STATES, R_CONSOLES, R_REBUILD, NRSET }; // RetroArch fixed rows (dynamic per-console rows follow)
-enum { P_NRO, P_GAMES, P_SAVES, P_STATES, P_CONSOLES, NPSET }; // custom-emulator config rows
+enum { R_NRO, R_PLAYLIST,
+#if ROMM_SAVESYNC
+       R_SAVES, R_STATES,
+#endif
+       R_CONSOLES, R_REBUILD, NRSET }; // RetroArch fixed rows (dynamic per-console rows follow)
+enum { P_NRO, P_GAMES,
+#if ROMM_SAVESYNC
+       P_SAVES, P_STATES,
+#endif
+       P_CONSOLES,
+#if ROMM_SAVESYNC
+       P_IDMODE,
+#endif
+       P_MENU, NPSET }; // custom-emulator config rows
 
 // Draw one label/value settings row with the shared look. Returns the row's top y.
 static float settings_row(int i,int sel,float y,float rh,const char*label,const char*val){
@@ -1201,6 +1357,21 @@ static void hover_tip(int key,const char*desc){
 static const char* CHANGELOG =
 "romM2NX  -  what's new\n"
 "\n"
+"1.03\n"
+"- Boot straight into a game: press RS in the library, or Open in emulator. RetroArch\n"
+"  chain-loads the right core; SW2PS2 boots via its launch.json; per-emulator\n"
+"  'Launch into' can switch to the emulator's own menu instead.\n"
+"- Missing downloads (Settings): scan every system for games not yet on your SD card,\n"
+"  then queue one, a whole system, or the lot. Shows counts, sizes and free space.\n"
+"- Downloads are written as .part and renamed only when complete, so an interrupted\n"
+"  download is never mistaken for an installed game. The queue skips duplicates and\n"
+"  games you already have. Press + asks before quitting and stops cleanly.\n"
+"- On the Downloads tab: Minus deletes a file, Y clears the queue.\n"
+"- Search runs on the server now - per system, or 'Search all systems' from the\n"
+"  systems list - plus filter (ZL) and sort (ZR). Accented titles fold for matching.\n"
+"- Fix for downloads whose names use special characters (e.g. the en-dash in HITMAN).\n"
+"- Thanks to bijouflames, whose pull requests these fixes came from.\n"
+"~~~\n"
 "1.02\n"
 "- New Server setup menu gathers the server address, login, download folder,\n"
 "  a Test server connection button, and the update channel in one place.\n"
@@ -1208,7 +1379,6 @@ static const char* CHANGELOG =
 "  Check for updates row shows when you're on beta.\n"
 "- First-run setup: on first launch romM2NX asks for your server (and checks it\n"
 "  is reachable), then your username and password. Clear saved login brings it back.\n"
-"~~~\n"
 "1.01\n"
 "- Updates now show a download progress window, then prompt you to restart\n"
 "  straight into the new version - no more manual file copying.\n"
@@ -1293,9 +1463,12 @@ static void changelog_dismiss(void){
 }
 static void draw_settings(int sel){
     frame_begin(); topbar(g_result[0]?g_result:"Settings");
-    const char* labels[NSET]={"Server setup","Theme color","Emulator settings","Check for updates","Change logs"};
+    const char* labels[NSET]={"Server setup","Missing downloads","Theme color","Emulator settings","Check for updates","Change logs"};
     char vals[NSET][256];
     snprintf(vals[S_SERVERSETUP],256,"server, login, downloads, update channel   (A to open)");
+    snprintf(vals[S_MISSING],256, g_miss_scanned ? "%d missing across %d system(s)   (A to re-scan)"
+                                                  : "scan the library for games not yet downloaded   (A to scan)",
+             g_miss_total, g_nmiss);
     snprintf(vals[S_THEME],256,"%s   (Left/Right to change)",THEME_NAMES[g_theme]);
     { char el[256]; int o=snprintf(el,sizeof(el),"RetroArch");
       for(int i=0;i<g_ncust && o<200;i++) o+=snprintf(el+o,sizeof(el)-o,", %s",g_cust[i].name);
@@ -1310,6 +1483,7 @@ static void draw_settings(int sel){
     snprintf(vals[S_CHANGELOG],256,"what's new this version   (A to view)");
     static const char* descs[NSET]={
         "Server address, login, download folder, connection test, and update channel.",
+        "Scan every system for games on the server that aren't on your SD card yet, then queue them.",
         "Accent color used throughout the app. Press Left/Right to change it.",
         "Per-emulator setup: launch paths, folders, and which systems each one runs.",
         "Check GitHub for a newer release and install it in place, then restart.",
@@ -1382,13 +1556,19 @@ static int ra_row_count(void){ return NRSET; }
 // Fill label/val for RetroArch row r (r>=NRSET is a per-console extension row).
 static void ra_row_text(int r,char*label,int ll,char*val,int vl){
     if(r<NRSET){
-        static const char* fx[NRSET]={"RetroArch .nro path","Playlist folder","Saves folder","States folder","Associated consoles","Rebuild playlists"};
+        static const char* fx[NRSET]={"RetroArch .nro path","Playlist folder",
+#if ROMM_SAVESYNC
+            "Saves folder","States folder",
+#endif
+            "Associated consoles","Rebuild playlists"};
         copy_field(label,ll,fx[r]);
         switch(r){
           case R_NRO:      snprintf(val,vl,"%s   (A to browse)",g_ranro[0]?g_ranro:"(auto-detect)"); break;
           case R_PLAYLIST: snprintf(val,vl,"%s   (A to browse)",g_ra_dir); break;
+#if ROMM_SAVESYNC
           case R_SAVES:    snprintf(val,vl,"%s   (A to browse)",g_sav_dir); break;
           case R_STATES:   snprintf(val,vl,"%s   (A to browse)",g_sta_dir); break;
+#endif
           case R_CONSOLES: snprintf(val,vl,"%d assigned   (A to choose)",csv_count(g_ra_consoles)); break;
           case R_REBUILD:  snprintf(val,vl,"press A  (adds every downloaded game to RetroArch)"); break;
         }
@@ -1405,8 +1585,10 @@ static void ra_row_desc(int r,char*out,int osz){
         static const char* d[NRSET]={
             "Full path to the RetroArch .nro. Leave unset to auto-detect the usual location.",
             "Folder where RetroArch keeps its playlist (.lpl) files.",
+#if ROMM_SAVESYNC
             "Folder where RetroArch stores in-game saves.",
             "Folder where RetroArch stores save states.",
+#endif
             "Which systems launch through RetroArch. A opens the checklist.",
             "Rewrites RetroArch playlists so every downloaded game shows up."};
         copy_field(out,osz,d[r]);
@@ -1438,7 +1620,15 @@ static void draw_emu_settings(int emu,int sel){
     char ttl[64]; snprintf(ttl,sizeof(ttl),"%s settings",emu_name(emu));
     topbar(g_result[0]?g_result:ttl);
     char l0[64]; snprintf(l0,sizeof(l0),"%s .nro path",emu_name(emu));
-    const char* labels[NPSET]={l0,"Games / ISO folder","Saves folder","States folder","Associated consoles"};
+    const char* labels[NPSET]={l0,"Games / ISO folder",
+#if ROMM_SAVESYNC
+        "Saves folder","States folder",
+#endif
+        "Associated consoles",
+#if ROMM_SAVESYNC
+        "Save naming",
+#endif
+        "Launch into"};
     const char*en=emu_name(emu);
     char d0[96],d1[96],d2[96],d3[96],d4[96];
     snprintf(d0,sizeof(d0),"Full path to the %s .nro that games launch through. A opens a file browser.",en);
@@ -1446,14 +1636,29 @@ static void draw_emu_settings(int emu,int sel){
     snprintf(d2,sizeof(d2),"Folder where %s stores in-game saves.",en);
     snprintf(d3,sizeof(d3),"Folder where %s stores save states.",en);
     snprintf(d4,sizeof(d4),"Which systems launch through %s. A opens the checklist.",en);
-    const char* descs[NPSET]={d0,d1,d2,d3,d4};
+    const char* d6="Boot straight into the game, or open the emulator's own menu with no game loaded.";
+    const char* descs[NPSET]={d0,d1,
+#if ROMM_SAVESYNC
+        d2,d3,
+#endif
+        d4,
+#if ROMM_SAVESYNC
+        "How this emulator names save files. ROM filename for most; Game/disc ID for PPSSPP.",
+#endif
+        d6};
     char vals[NPSET][256];
     const char*nro=emu_nro(emu),*gm=emu_games(emu),*sv=emu_sav(emu),*st=emu_sta(emu);
     snprintf(vals[P_NRO],256,"%s   (A to browse)",nro[0]?nro:"(not set)");
     snprintf(vals[P_GAMES],256,"%s   (A to browse)",gm[0]?gm:"(not set)");
+#if ROMM_SAVESYNC
     snprintf(vals[P_SAVES],256,"%s   (A to browse)",sv[0]?sv:"(not set)");
     snprintf(vals[P_STATES],256,"%s   (A to browse)",st[0]?st:"(not set)");
+#endif
     snprintf(vals[P_CONSOLES],256,"%d assigned   (A to choose)",csv_count(emu_consoles(emu)));
+#if ROMM_SAVESYNC
+    snprintf(vals[P_IDMODE],256,"%s   (A to toggle)",emu_idmode(emu)?"Game / disc ID (PPSSPP)":"ROM filename (default)");
+#endif
+    snprintf(vals[P_MENU],256,"%s   (A to toggle)",emu_menu(emu)?"Emulator menu":"The game");
     float y=96, rh=64;
     for(int i=0;i<NPSET;i++) settings_row(i,sel,y,rh,labels[i],vals[i]);
     hover_tip((emu==1?200:300)+sel, (sel>=0&&sel<NPSET)?descs[sel]:"");
@@ -1509,6 +1714,7 @@ static void fat_safe_name(char*s){
     for(int i=0; s[i] && o<250; i++){ unsigned char c=(unsigned char)s[i];
         if(c==':'){ if(o>0 && out[o-1]!=' ') out[o++]=' '; out[o++]='-'; }
         else if(c=='/'||c=='\\'||c=='*'||c=='?'||c=='"'||c=='<'||c=='>'||c=='|'||c<32) out[o++]='_';
+        else if(c>=0x80){ if(o==0||out[o-1]!='_') out[o++]='_'; }   // non-ASCII (e.g. en-dash in a title): collapse a byte-run to one '_'
         else out[o++]=(char)c; }
     while(o>0 && (out[o-1]==' '||out[o-1]=='.')) o--;     // no trailing space or dot
     out[o]=0; strcpy(s,out);
@@ -1646,7 +1852,7 @@ static void start_download(int id, const char*name, const char*slugin){
     copy_field(g_dl.slug,sizeof(g_dl.slug),slug);
     copy_field(g_dl.fname,sizeof(g_dl.fname),fname);        // the actual name the file is saved under (for post-download moves)
     char dir[320]; mkdir(g_dl_base,0777); snprintf(dir,sizeof(dir),"%s/%s",g_dl_base,slug); mkdir(dir,0777);
-    char full[600]; snprintf(full,sizeof(full),"%s/%s",dir,fname);
+    char full[600]; snprintf(full,sizeof(full),"%s/%s.part",dir,fname);   // .part until every byte has arrived
     int fd=open(full,O_WRONLY|O_CREAT|O_TRUNC,0777);
     if(fd<0){ logline("can't create %s: %s",full,strerror(errno)); dl_fail("open file"); return; }
     if(total>0 && ftruncate(fd,total)!=0){ lseek(fd,total-1,SEEK_SET); char z=0; (void)write(fd,&z,1); lseek(fd,0,SEEK_SET); }  // preallocate
@@ -1663,12 +1869,30 @@ static void start_download(int id, const char*name, const char*slugin){
     logline("download started: %s -> %s (%ld bytes, %ld chunk%s, %d worker%s)",fname,dir,total,g_nchunks,g_nchunks>1?"s":"",W,W>1?"s":"");
 }
 
-static void enqueue_dl(Game*g){
+static int queue_has(int id){ for(int i=0;i<g_qcount;i++) if(g_queue[(g_qhead+i)%MAX_QUEUE].id==id) return 1; return 0; }
+static void enqueue_q(int id,const char*name,const char*slug){
+    if(queue_has(id)) return;                       // already waiting
     if(g_qcount>=MAX_QUEUE){ logline("queue full"); return; }
     int idx=(g_qhead+g_qcount)%MAX_QUEUE;
-    g_queue[idx].id=g->id; copy_field(g_queue[idx].name,sizeof(g_queue[idx].name),g->name);
-    copy_field(g_queue[idx].slug,sizeof(g_queue[idx].slug),g->slug);
-    g_qcount++; logline("queued: %s (%d in queue)",g->name,g_qcount);
+    g_queue[idx].id=id; copy_field(g_queue[idx].name,sizeof(g_queue[idx].name),name);
+    copy_field(g_queue[idx].slug,sizeof(g_queue[idx].slug),slug);
+    g_qcount++; logline("queued: %s (%d in queue)",name,g_qcount);
+}
+static void enqueue_dl(Game*g){
+    if(g->installed) return;                        // already on the card
+    enqueue_q(g->id,g->name,g->slug);
+}
+static void clear_queue(void){ g_qhead=0; g_qcount=0; logline("download queue cleared"); }
+static double g_quit_until=0;
+static void stop_downloads(void){          // join workers before tearing down sockets on exit
+    if(g_dl.active){
+        __atomic_store_n(&g_seg_err,1,__ATOMIC_RELEASE);      // workers stop claiming chunks
+        for(int i=0;i<g_nwk;i++) threadWaitForExit(&g_wkth[i]);
+        g_dl.active=0; g_wkrun=0; g_nwk=0;
+        if(g_wfd>=0){ close(g_wfd); g_wfd=-1; }
+        logline("downloads stopped on exit");
+    }
+    g_qhead=0; g_qcount=0;
 }
 static void start_next(void){
     if(g_dl.active || g_qcount==0) return;
@@ -1819,8 +2043,8 @@ static unsigned char* read_file_alloc(const char*path,long*outlen){
     *outlen=sz; return buf;
 }
 // kind: 0 = save (/api/saves, saveFile), 1 = state (/api/states, stateFile).
-// Save/state sync is shelved for now (emulators name saves too inconsistently); kept for later.
-__attribute__((unused)) static void upload_asset(const Game*g,int kind){
+// Finds the game's local save/state file (named per the emulator's naming mode) and uploads it.
+static void upload_asset(const Game*g,int kind){
     if(g_host[0]==0 || g_user[0]==0){ toast("Set up your server and login first"); return; }
     int emu=emu_for_game(g);                                 // route by associated console
     const char*dir   = kind? emu_sta(emu) : emu_sav(emu);
@@ -1828,13 +2052,16 @@ __attribute__((unused)) static void upload_asset(const Game*g,int kind){
     const char*api   = kind? "states" : "saves";
     if(!dir[0]){ char m[160]; snprintf(m,sizeof(m),"Set the %s %s folder in settings",emu_name(emu),kind?"states":"saves"); toast(m); return; }
     char full[700]; int found=0; char keydesc[160];
-    if(emu==0){                                   // RetroArch: save is named after the ROM content file
+    if(emu_idmode(emu)==0){                       // filename mode: save is named after the ROM file (RetroArch, SW2*, Dolphin, melonDS)
         char rom[700],base[256];
         if(game_local_path(g,rom,sizeof(rom))){ const char*bn=strrchr(rom,'/'); bn=bn?bn+1:rom; copy_field(base,sizeof(base),bn); char*dot=strrchr(base,'.'); if(dot&&dot!=base)*dot=0; }
         else game_base(g,base,sizeof(base));
-        char ext[16]; ra_console_ext(g->slug,kind,ext,sizeof(ext));   // per-console override, default .srm/.state
+        char ext[16];
+        if(emu==0) ra_console_ext(g->slug,kind,ext,sizeof(ext));      // RetroArch per-console override
+        else copy_field(ext,sizeof(ext), kind?emu_stateext(emu):emu_saveext(emu));
+        if(!ext[0]) copy_field(ext,sizeof(ext), kind?".state":".srm");
         if(!kind){ const char*se[1]={ext}; found=find_asset(dir,base,se,1,full,sizeof(full)); }
-        else {                                    // states: the extension plus RetroArch's slot variants
+        else {                                    // states: the extension plus common slot variants
             char ex[12][24]; const char*sp[12]; int ne=0;
             snprintf(ex[ne],sizeof(ex[0]),"%s",ext); sp[ne]=ex[ne]; ne++;
             snprintf(ex[ne],sizeof(ex[0]),"%s.auto",ext); sp[ne]=ex[ne]; ne++;
@@ -1842,11 +2069,11 @@ __attribute__((unused)) static void upload_asset(const Game*g,int kind){
             found=find_asset(dir,base,sp,ne,full,sizeof(full));
         }
         snprintf(keydesc,sizeof(keydesc),"\"%s\"%s",base,ext);
-    } else {                                      // SW2PS2 / PPSSPP: save is named by the game's internal id
+    } else {                                      // disc-id mode: save is named by the game's internal id (PPSSPP)
         char key[64]=""; const char*ext = kind? emu_stateext(emu):emu_saveext(emu);
-        if(!ext[0]){ char m[200]; snprintf(m,sizeof(m),"Set the %s %s extension in settings",emu_name(emu),kind?"state":"save"); toast(m); return; }
+        if(!ext[0]) copy_field(ext,sizeof(ext), kind?".ppst":".bin");
         char iso[700]; int haveiso=find_emu_iso(g,emu,iso,sizeof(iso));
-        if(haveiso){ int r = (emu==1)? ps2_serial(iso,key,sizeof(key)) : psp_discid(iso,key,sizeof(key)); (void)r; }
+        if(haveiso){ psp_discid(iso,key,sizeof(key)); if(!key[0]) ps2_serial(iso,key,sizeof(key)); }   // PSP disc id, else PS2 serial
         if(!key[0]){ char m[240]; snprintf(m,sizeof(m),"Couldn't read the %s game id - set its games/ISO folder in settings (.iso only)",emu_name(emu)); toast(m); logline("%s: id read failed for rom %d (iso=%d)",emu_name(emu),g->id,haveiso); return; }
         found = find_asset_id(dir,key,ext,3,full,sizeof(full));
         snprintf(keydesc,sizeof(keydesc),"%s*%s",key,ext);
@@ -1929,9 +2156,10 @@ static int game_local_path(const Game*g,char*out,int osz){
 static void refresh_installed(void){
     char tmp[700];
     for(int i=0;i<g_ngames;i++) g_games[i].installed = game_local_path(&g_games[i],tmp,sizeof(tmp)) ? 1 : 0;
+    rebuild_view();   // keep the view (and any "Installed" filter) consistent with install state
 }
 // Pull the newest save (kind 0) / state (kind 1) from the server into the local folder.
-__attribute__((unused)) static void download_asset(const Game*g,int kind){
+static void download_asset(const Game*g,int kind){
     if(g_host[0]==0 || g_user[0]==0){ toast("Set up your server and login first"); return; }
     const char*api=kind?"states":"saves";
     int emu=emu_for_game(g);                                 // route by associated console
@@ -1972,11 +2200,68 @@ static void launch_game(const Game*g){
         for(size_t i=0;i<sizeof(cand)/sizeof(cand[0]);i++){ if(!cand[i][0]) continue; struct stat st; if(stat(cand[i],&st)==0){ nro=cand[i]; break; } }
         if(!nro){ toast("RetroArch .nro not found - set it in settings"); return; }
     }
-    // Open the emulator itself (no content arg) and let the user pick the ROM there.
-    // The ROM must still be downloaded first (checked above), so the button stays gated.
-    static char args[700]; snprintf(args,sizeof(args),"\"%s\"",nro);
-    envSetNextLoad(nro,args);
-    logline("opening %s (emu=%s); ROM present at %s",nro,emu_name(emu),rom);
+    // Boot straight into the game: argv[0] = emulator .nro (so its resources resolve),
+    // argv[1] = the ROM path. The per-emulator "Launch into: menu" toggle keeps the old
+    // behaviour (open the emulator with no content) for anyone who wants it.
+    char romarg[700]; copy_field(romarg,sizeof(romarg),rom);
+    int is_ra = (emu==0);
+    if(!is_ra){ const char*e=emu_nro(emu); const char*b=strrchr(e,'/'); b=b?b+1:e;
+                if(!strncasecmp(b,"retroarch",9)) is_ra=1; }   // a custom emulator pointed at RetroArch
+    if(is_ra && !strncmp(romarg,"sdmc:",5)) memmove(romarg,romarg+5,strlen(romarg+5)+1);  // RA content form carries no sdmc: prefix
+    static char args[1500];
+    const char *loadnro = nro;
+    if(emu_menu(emu)) snprintf(args,sizeof(args),"\"%s\"",nro);     // menu-only: no content arg
+    else if(is_ra){
+        // RetroArch "cores" are whole NROs with one core statically linked; the frontend NRO is
+        // only a launcher. Chain-load the core NRO itself, picked from the ROM's platform folder.
+        static const struct { const char *sys, *core; } rasys[] = {
+            {"gb","gambatte"},{"gbc","gambatte"},{"gba","mgba"},
+            {"genesis","genesis_plus_gx"},{"nes","fceumm"},{"snes","snes9x"},
+            {"n64","mupen64plus_next"},{"nds","melonds"},
+        };
+        char coreslot[160] = "sdmc:/retroarch/cores/gambatte_libretro_libnx.nro";
+        const char *sl = strrchr(romarg,'/');
+        if(sl){ const char *se=sl; while(se>romarg && se[-1]!='/') se--;
+            char sys[24]; size_t nn=(size_t)(sl-se); if(nn>=sizeof(sys)) nn=sizeof(sys)-1;
+            memcpy(sys,se,nn); sys[nn]='\0';
+            for(size_t i=0;i<sizeof(rasys)/sizeof(rasys[0]);i++)
+                if(!strcmp(sys,rasys[i].sys)){ snprintf(coreslot,sizeof(coreslot),"sdmc:/retroarch/cores/%s_libretro_libnx.nro",rasys[i].core); break; }
+        }
+        struct stat cst;
+        if(stat(coreslot,&cst)!=0){            // core NRO not installed: fall back to opening the frontend menu
+            snprintf(args,sizeof(args),"\"%s\"",nro); loadnro=nro;
+            logline("RA core %s missing - opening RetroArch menu instead",coreslot);
+        } else {
+            // argv[0] is skipped by RA (optind=1); argv[1] must be the content, with no options before it.
+            snprintf(args,sizeof(args),"\"%s\" \"%s\"",coreslot,romarg);
+            loadnro = coreslot;
+        }
+    }
+    else {
+        const char*b=strrchr(nro,'/'); b=b?b+1:nro;    // emulator .nro basename, for per-emulator boot quirks
+        if(!strncasecmp(b,"sw2ps2",6)){
+            // SW2PS2 ignores argv; on startup it boots whatever its launch.json names
+            // ({"dir","name"} with dir/name an existing file). Write that, then open the nro.
+            char dpart[700]; copy_field(dpart,sizeof(dpart),rom);
+            char*sl=strrchr(dpart,'/'); const char*npart=rom;
+            if(sl){ *sl=0; npart=sl+1; }
+            // FAT names can't contain " or \, so no JSON escaping is needed.
+            char js[1500]; int jn=snprintf(js,sizeof(js),"{\"dir\":\"%s\",\"name\":\"%s\"}",dpart,npart);
+            mkdir("sdmc:/switch/sw2ps2",0777);
+            FILE*jf=fopen("sdmc:/switch/sw2ps2/launch.json","wb");
+            if(jf){ fwrite(js,1,(size_t)jn,jf); fclose(jf); logline("SW2PS2 launch.json -> dir=%s name=%s",dpart,npart); }
+            else logline("SW2PS2: couldn't write launch.json - will open to the menu");
+            snprintf(args,sizeof(args),"\"%s\"",nro);
+        } else if(!strncasecmp(b,"n-launcher",10) || !strncasecmp(b,"nlauncher",9)){
+            // N-launcher has no public way to boot one title directly, so open its list.
+            snprintf(args,sizeof(args),"\"%s\"",nro);
+            logline("N-launcher: opening its menu (direct boot not supported)");
+        } else {
+            snprintf(args,sizeof(args),"\"%s\" \"%s\"",nro,romarg);   // PPSSPP, Dolphin, melonDS: accept argv[1]
+        }
+    }
+    envSetNextLoad(loadnro,args);
+    logline("opening args=%s (emu=%s); ROM present at %s",args,emu_name(emu),rom);
     g_launch=1;   // breaks the main loop; the emulator loads when romM2NX exits
 }
 
@@ -2135,6 +2420,13 @@ static void pump_download(void){
     } else {
         g_dl.state=2;
         logline("download done: %s (%ld of %ld bytes written)",g_dl.name,g_written,g_dl.total);
+        // The file was written as <fname>.part; rename to the real name only now, so its
+        // presence means "complete". An interrupted download leaves the .part, which
+        // refresh_installed() and the missing scan then correctly ignore.
+        { char part[700],fin2[700];
+          snprintf(part,sizeof(part),"%s/%s/%s.part",g_dl_base,g_dl.slug,g_dl.fname);
+          snprintf(fin2,sizeof(fin2),"%s/%s/%s",g_dl_base,g_dl.slug,g_dl.fname);
+          remove(fin2); if(rename(part,fin2)!=0) logline("rename failed for %s (errno %d)",g_dl.fname,errno); }
         write_playlist(g_dl.slug);
         // PPSSPP can't point elsewhere for ISOs, so move a finished PSP disc image into its
         // Games folder: if the routed emulator has one set, move the finished file into it
@@ -2156,7 +2448,7 @@ static void pump_download(void){
           } }
     }
     scan_downloads();
-    refresh_installed();   // a game may have just become installed -> update its grid badge
+    refresh_installed(); rebuild_view();   // a game may have just become installed -> update badge + any installed filter
 }
 
 // ---- folder browser (SD card only) ----------------------------------------
@@ -2303,6 +2595,130 @@ static void fb_input(u64 k){
 // ---- console picker: assign platforms to an emulator with checkboxes ---------
 typedef struct { int active, emu, sel; } ConsolePick;   // emu: 0 = RetroArch, 1 = SW2PS2, 2 = PPSSPP
 static ConsolePick g_cp;
+#include <sys/statvfs.h>
+// --- Missing downloads: scan every system for games not yet on the SD card ---
+// The scans reload each platform's full list, so they must run with the library search
+// cleared (otherwise a live search would hide games from the count); g_searchq is saved
+// and restored around each scan, and restore_library() reloads what the user was viewing.
+static void restore_library(void){
+    if(g_cur_pid) load_games_for_platform(g_cur_pid,g_cur_platform);
+    else if(g_nplat>0) load_games_for_platform(g_platforms[0].id,g_platforms[0].name);
+    refresh_installed(); rebuild_view();
+}
+static void scan_missing(void){
+    char saved[192]; copy_field(saved,sizeof(saved),g_searchq); g_searchq[0]=0;
+    g_nmiss=0; g_miss_total=0;
+    for(int i=0;i<g_nplat;i++){
+        if(load_games_for_platform(g_platforms[i].id,g_platforms[i].name)>0){
+            refresh_installed();
+            int tot=g_ngames, miss=0; long by=0;
+            for(int j=0;j<g_ngames;j++) if(!g_games[j].installed){ miss++; by+=g_games[j].size; }
+            if(miss && g_nmiss<MAX_PLATFORMS){
+                g_miss[g_nmiss].pid=g_platforms[i].id; g_miss[g_nmiss].missing=miss; g_miss[g_nmiss].total=tot;
+                g_miss[g_nmiss].bytes=by;
+                g_nmiss++; g_miss_total+=miss; } } }
+    g_miss_scanned=1;
+    logline("missing scan: %d across %d system(s)",g_miss_total,g_nmiss);
+    copy_field(g_searchq,sizeof(g_searchq),saved);
+    restore_library();
+}
+static void queue_missing_pid(int pid){
+    char saved[192]; copy_field(saved,sizeof(saved),g_searchq); g_searchq[0]=0;
+    for(int i=0;i<g_nplat;i++) if(g_platforms[i].id==pid){
+        if(load_games_for_platform(pid,g_platforms[i].name)>0){
+            refresh_installed();
+            for(int j=0;j<g_ngames;j++) if(!g_games[j].installed) enqueue_dl(&g_games[j]); }
+        break; }
+    copy_field(g_searchq,sizeof(g_searchq),saved);
+    start_next();
+}
+static void queue_missing(void){
+    for(int i=0;i<g_nmiss;i++) queue_missing_pid(g_miss[i].pid);
+    restore_library();
+}
+static void sd_free(char*out,int osz){        // free space on the SD card, via statvfs
+    struct statvfs v;
+    if(statvfs("sdmc:/",&v)==0)
+        snprintf(out,osz,"%.1f GB free of %.1f GB",
+                 (double)v.f_bavail*v.f_frsize/1e9,(double)v.f_blocks*v.f_frsize/1e9);
+    else copy_field(out,osz,"");
+}
+static void load_missing_games(int pid){
+    char saved[192]; copy_field(saved,sizeof(saved),g_searchq); g_searchq[0]=0;
+    g_nmg=0;
+    const char*pn="?";
+    for(int i=0;i<g_nplat;i++) if(g_platforms[i].id==pid){ pn=g_platforms[i].name; break; }
+    if(load_games_for_platform(pid,pn)>0){
+        refresh_installed();
+        for(int j=0;j<g_ngames && g_nmg<1000;j++) if(!g_games[j].installed){
+            g_mg[g_nmg].id=g_games[j].id;
+            copy_field(g_mg[g_nmg].name,sizeof(g_mg[g_nmg].name),g_games[j].name);
+            copy_field(g_mg[g_nmg].slug,sizeof(g_mg[g_nmg].slug),g_games[j].slug);
+            g_mg[g_nmg].size=g_games[j].size; g_nmg++; } }
+    copy_field(g_searchq,sizeof(g_searchq),saved);
+    restore_library();
+}
+static int g_missg_scroll=0;
+static void draw_missg(int sel){
+    frame_begin(); topbar("Missing games");
+    float y=96, rh=58;
+    int nrows=g_nmg+1;                       // rows plus the "Queue all" row
+    int vis=(int)((g_h-60-y)/rh); if(vis<1)vis=1;
+    int scroll=g_missg_scroll;
+    if(sel<scroll)scroll=sel;
+    if(sel>=scroll+vis)scroll=sel-vis+1;
+    if(scroll>nrows-vis)scroll=nrows-vis;
+    if(scroll<0)scroll=0;
+    g_missg_scroll=scroll;
+    for(int i=scroll;i<nrows&&i<scroll+vis;i++){
+        char lab[128], val[64], hs[24];
+        if(i<g_nmg){
+            human_size(g_mg[i].size,hs,sizeof(hs));
+            copy_field(lab,sizeof(lab),g_mg[i].name);
+            snprintf(val,sizeof(val),"%s   (A to queue)",hs[0]?hs:"size unknown");
+        } else {
+            copy_field(lab,sizeof(lab),"Queue all");
+            snprintf(val,sizeof(val),"%d game(s)   (A to queue them all)",g_nmg);
+        }
+        settings_row(i,sel,y-scroll*rh,rh,lab,val);
+    }
+    footer("Up/Down select   A queue   B back");
+    draw_toast();
+    frame_end();
+}
+static int g_miss_scroll=0;
+static void draw_miss(int sel){
+    char fr[64]; sd_free(fr,sizeof(fr));
+    frame_begin(); topbar("Missing downloads");
+    float y=96, rh=64;
+    int nrows=g_nmiss+1;                      // per-system rows + the "Download all" row
+    int vis=(int)((g_h-60-y)/rh); if(vis<1)vis=1;
+    int scroll=g_miss_scroll;
+    if(sel<scroll)scroll=sel;
+    if(sel>=scroll+vis)scroll=sel-vis+1;
+    if(scroll>nrows-vis)scroll=nrows-vis;
+    if(scroll<0)scroll=0;
+    g_miss_scroll=scroll;
+    for(int i=scroll;i<nrows&&i<scroll+vis;i++){
+        char lab[64], val[96];
+        if(i<g_nmiss){
+            const char*pn="?";
+            for(int p=0;p<g_nplat;p++) if(g_platforms[p].id==g_miss[i].pid){ pn=g_platforms[p].name; break; }
+            copy_field(lab,sizeof(lab),pn);
+            char hs[24]; human_size(g_miss[i].bytes,hs,sizeof(hs));
+            snprintf(val,sizeof(val),"%d missing of %d   %s   (A open, Y queue)",g_miss[i].missing,g_miss[i].total,hs);
+        } else {
+            copy_field(lab,sizeof(lab),"Download all");
+            snprintf(val,sizeof(val),"%d game(s)   (A to queue them all)",g_miss_total);
+        }
+        settings_row(i,sel,y-scroll*rh,rh,lab,val);
+    }
+    footer("Up/Down select   A open   Y queue system   B back");
+    if(fr[0]){ float fw=text_w(&g_font,fr);
+               text(&g_font,g_w-40-fw,g_h-18,fr,0,g_acc[0],g_acc[1],g_acc[2],1.0f); }
+    draw_toast();
+    frame_end();
+}
 static int load_platforms(void);                        // forward decl (defined earlier)
 static void cpick_open(int emu){
     g_cp.active=1; g_cp.emu=emu; g_cp.sel=0;
@@ -2372,7 +2788,7 @@ static int grid_hit(void){
     if(g_tapy<top || g_tapx<marginx || g_tapx>=g_w-marginx) return -1;
     int c=(int)((g_tapx-marginx)/cellw); if(c<0||c>=cols) return -1;
     int rrel=(int)((g_tapy-top)/cellh); if(rrel<0||rrel>=visrows) return -1;
-    int i=(g_grid_scroll+rrel)*cols+c; return (i>=0 && i<g_ngames)?i:-1;
+    int v=(g_grid_scroll+rrel)*cols+c; return (v>=0 && v<g_nview)?v:-1;
 }
 static int detail_hit(void){      // mirrors draw_detail's button grid
     if(!g_tap) return -1;
@@ -2381,6 +2797,13 @@ static int detail_hit(void){      // mirrors draw_detail's button grid
     if(hit(ix0,r0y,half,r0h)) return D_DOWNLOAD;
     if(hit(cx2,r0y,half,r0h)) return D_PLAY;
     float dy=r0y+r0h+gap, dh=60; if(hit(ix0,dy,bw,dh)) return D_DELETE;
+#if ROMM_SAVESYNC
+    float sh=56, s2y=dy+dh+gap, s3y=s2y+sh+gap;   // mirrors the 2x2 sync grid
+    if(hit(ix0,s2y,half,sh)) return D_SAVE_UP;
+    if(hit(cx2,s2y,half,sh)) return D_SAVE_DN;
+    if(hit(ix0,s3y,half,sh)) return D_STATE_UP;
+    if(hit(cx2,s3y,half,sh)) return D_STATE_DN;
+#endif
     return -1;
 }
 
@@ -2473,7 +2896,16 @@ int main(int argc, char**argv){
 
     while(appletMainLoop()){
         padUpdate(&pad); u64 k=padGetButtonsDown(&pad);
-        if(k&HidNpadButton_Plus)break;
+        if(k&HidNpadButton_Plus){
+            if(g_dl.active || g_qcount>0){
+                if(now_sec()<g_quit_until){ stop_downloads(); break; }   // second press within the window: stop and quit
+                g_quit_until=now_sec()+4.0;
+                char m[96];
+                if(g_dl.active) snprintf(m,sizeof(m),"Download in progress - press + again to quit");
+                else            snprintf(m,sizeof(m),"%d queued - press + again to quit",g_qcount);
+                toast(m);
+            } else break;
+        }
         // Hold-to-repeat for the d-pad / stick directions: after a short delay, a held
         // direction fires repeatedly so you can scroll long lists without tapping each step.
         { static const u64 RPT = HidNpadButton_Up|HidNpadButton_Down|HidNpadButton_Left|HidNpadButton_Right
@@ -2545,36 +2977,99 @@ int main(int argc, char**argv){
                 { int s=consume_drag(46); if(s){ psel-=s; if(psel<0)psel=0; else if(psel>g_nplat-1)psel=g_nplat-1; } }
                 if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(psel<g_nplat-1)psel++; }
                 if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(psel>0)psel--; }
-                if(k&HidNpadButton_A){ if(g_nplat>0 && load_games_for_platform(g_platforms[psel].id,g_platforms[psel].name)>0){ gsel=0; lmode=MODE_LIST; refresh_installed(); } }
+                if(k&HidNpadButton_A){ g_search[0]=0; g_searchq[0]=0;   // fresh platform: drop any prior search
+                    if(g_nplat>0 && load_games_for_platform(g_platforms[psel].id,g_platforms[psel].name)>0){ gsel=0; lmode=MODE_LIST; refresh_installed(); rebuild_view(); } }
+                if(k&HidNpadButton_X){                         // X: search every system at once
+                    char q[64]; q[0]=0;
+                    if(ask("Search all systems by name",0,q,sizeof(q)) && q[0]){
+                        copy_field(g_search,sizeof(g_search),q); build_searchq();
+                        if(load_search_all()>0){ gsel=0; lmode=MODE_LIST; refresh_installed(); rebuild_view(); g_grid_scroll=0; g_grid_px=0;
+                            toast(g_nview? "Results from all systems" : "No matches"); }
+                        else toast("No matches");
+                    }
+                }
                 draw_platforms(psel);
             } else if(lmode==MODE_LIST){
                 if(k&HidNpadButton_Y){ g_view^=1; }           // toggle cover grid <-> text list
+                // --- search / sort / filter (operate on the whole system, so pull all pages first) ---
+                if(k&HidNpadButton_X){                         // X: edit the name search ("" clears it) - server-side
+                    char q[64]; copy_field(q,sizeof(q),g_search);
+                    if(ask("Search this system by name (leave blank to clear)",0,q,sizeof(q))){
+                        copy_field(g_search,sizeof(g_search),q); build_searchq();
+                        load_games_for_platform(g_cur_pid,g_cur_platform); refresh_installed(); rebuild_view();
+                        gsel=0; g_grid_scroll=0; g_grid_px=0;
+                        if(g_search[0]) toast(g_nview? "Search applied" : "No matches"); else toast("Search cleared");
+                    }
+                }
+                if(k&HidNpadButton_ZL){                        // ZL: cycle filter All -> Installed -> Not installed
+                    load_all_pages(); refresh_installed();
+                    int cur=(gsel>=0&&gsel<g_nview)?g_vidx[gsel]:-1;
+                    g_filter=(g_filter+1)%3; rebuild_view();
+                    gsel=0; for(int v=0;v<g_nview;v++) if(g_vidx[v]==cur){ gsel=v; break; }
+                    g_grid_scroll=0; g_grid_px=0; toast(FILTER_NAMES[g_filter]);
+                }
+                if(k&HidNpadButton_ZR){                        // ZR: cycle sort A-Z -> Z-A -> Installed first
+                    load_all_pages(); refresh_installed();
+                    int cur=(gsel>=0&&gsel<g_nview)?g_vidx[gsel]:-1;
+                    g_sort=(g_sort+1)%3; rebuild_view();
+                    gsel=0; for(int v=0;v<g_nview;v++) if(g_vidx[v]==cur){ gsel=v; break; }
+                    g_grid_scroll=0; g_grid_px=0; toast(SORT_NAMES[g_sort]);
+                }
                 if(g_view){                                    // text list: one column, up/down by 1
                     { int th=list_text_hit(); if(th>=0){ gsel=th; k|=HidNpadButton_A; g_tap=0; } }
-                    { int s=consume_drag(LV_ROWH); if(s){ gsel-=s; if(gsel<0)gsel=0; else if(gsel>g_ngames-1)gsel=g_ngames-1; } }
-                    if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(gsel<g_ngames-1)gsel++; }
-                    if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(gsel>0)gsel--; }
-                    if(gsel >= g_ngames - 8){ if(load_more()>0) refresh_installed(); }
+                    { int s=consume_drag(LV_ROWH); if(s){ gsel-=s; } }
+                    if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ gsel++; }
+                    if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ gsel--; }
+                    if(gsel >= g_nview - 8){ if(load_more()>0) refresh_installed(); }
                 } else {                                       // cover grid
                     { int th=grid_hit(); if(th>=0){ gsel=th; k|=HidNpadButton_A; g_tap=0; } }
-                    { float ch=((g_w-80)/(float)GRID_COLS-20)*1.35f+42; int s=consume_drag(ch); if(s){ gsel-=s*GRID_COLS; if(gsel<0)gsel=0; else if(gsel>g_ngames-1)gsel=g_ngames-1; } }
-                    if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){ if(gsel<g_ngames-1)gsel++; }
-                    if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){ if(gsel>0)gsel--; }
-                    if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(gsel+GRID_COLS<g_ngames)gsel+=GRID_COLS; }
+                    { float ch=((g_w-80)/(float)GRID_COLS-20)*1.35f+42; int s=consume_drag(ch); if(s){ gsel-=s*GRID_COLS; } }
+                    if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){ gsel++; }
+                    if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){ gsel--; }
+                    if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(gsel+GRID_COLS<g_nview)gsel+=GRID_COLS; }
                     if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(gsel-GRID_COLS>=0)gsel-=GRID_COLS; }
-                    if(gsel >= g_ngames - 2*GRID_COLS){ if(load_more()>0) refresh_installed(); }
+                    if(gsel >= g_nview - 2*GRID_COLS){ if(load_more()>0) refresh_installed(); }
                 }
-                if(k&HidNpadButton_A){ lmode=MODE_DETAIL; bsel=D_DOWNLOAD; g_detail_open_t=now_sec(); }
+                if(gsel>g_nview-1)gsel=g_nview-1; if(gsel<0)gsel=0;   // clamp to the (possibly filtered) view
+                if((k&HidNpadButton_StickR) && g_nview>0 && gsel>=0 && gsel<g_nview) launch_game(&g_games[g_vidx[gsel]]);  // RS: launch straight away
+                if((k&HidNpadButton_A) && g_nview>0){ lmode=MODE_DETAIL;
+                    bsel=(gsel>=0&&gsel<g_nview&&g_games[g_vidx[gsel]].installed)?D_PLAY:D_DOWNLOAD; g_detail_open_t=now_sec(); }
                 if(k&HidNpadButton_B){ lmode=MODE_PLATFORMS; }
                 if(g_view) draw_list_text(gsel); else draw_list(gsel);
             } else {  // MODE_DETAIL — navigable buttons: Download / Open in emulator + full-width Delete
+                if(gsel<0||gsel>=g_nview){ lmode=MODE_LIST; }   // the view shifted under us (e.g. a filter hid this game)
+                else {
+                Game*gg=&g_games[g_vidx[gsel]];
                 { int th=detail_hit(); if(th>=0){ bsel=th; k|=HidNpadButton_A; g_tap=0; } }
-                if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){  if(bsel==D_PLAY) bsel=D_DOWNLOAD; }
-                if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){ if(bsel==D_DOWNLOAD) bsel=D_PLAY; }
-                if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){    if(bsel==D_DELETE) bsel=D_DOWNLOAD; }
-                if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(bsel!=D_DELETE) bsel=D_DELETE; }
+                // grid nav:  [Download|Open]  /  [Delete]  /  [Upload save|Download save]  /  [Upload state|Download state]
+                if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){
+                    if(bsel==D_PLAY)bsel=D_DOWNLOAD;
+#if ROMM_SAVESYNC
+                    else if(bsel==D_SAVE_DN)bsel=D_SAVE_UP; else if(bsel==D_STATE_DN)bsel=D_STATE_UP;
+#endif
+                }
+                if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){
+                    if(bsel==D_DOWNLOAD)bsel=D_PLAY;
+#if ROMM_SAVESYNC
+                    else if(bsel==D_SAVE_UP)bsel=D_SAVE_DN; else if(bsel==D_STATE_UP)bsel=D_STATE_DN;
+#endif
+                }
+                if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){
+                    if(bsel==D_DELETE)bsel=D_DOWNLOAD;
+#if ROMM_SAVESYNC
+                    else if(bsel==D_SAVE_UP||bsel==D_SAVE_DN)bsel=D_DELETE;
+                    else if(bsel==D_STATE_UP)bsel=D_SAVE_UP; else if(bsel==D_STATE_DN)bsel=D_SAVE_DN;
+#endif
+                }
+                if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){
+                    if(bsel==D_DOWNLOAD||bsel==D_PLAY)bsel=D_DELETE;
+#if ROMM_SAVESYNC
+                    else if(bsel==D_DELETE)bsel=D_SAVE_UP;
+                    else if(bsel==D_SAVE_UP)bsel=D_STATE_UP; else if(bsel==D_SAVE_DN)bsel=D_STATE_DN;
+#endif
+                }
                 if(bsel!=D_DELETE) g_del_confirm_until=0;           // leaving Delete cancels the pending confirm
-                if(k&HidNpadButton_A){ Game*gg=&g_games[gsel];
+                if(k&HidNpadButton_A){
                     switch(bsel){
                         case D_DOWNLOAD: enqueue_dl(gg);
                             toast(g_dl.active ? "Added to the download queue - see the Downloads tab"
@@ -2582,12 +3077,21 @@ int main(int argc, char**argv){
                         case D_PLAY:     launch_game(gg);       break;
                         case D_DELETE: { char rp[700];
                             if(!game_local_path(gg,rp,sizeof(rp))){ toast("Nothing to delete - not downloaded"); break; }
-                            if(now_sec()<g_del_confirm_until){ g_del_confirm_until=0; delete_game(gg); }
+                            if(now_sec()<g_del_confirm_until){ g_del_confirm_until=0; delete_game(gg); refresh_installed(); rebuild_view();
+                                if(gsel>=g_nview)gsel=g_nview-1; if(gsel<0)gsel=0; if(g_nview==0)lmode=MODE_LIST; }
                             else { g_del_confirm_until=now_sec()+4.0; toast("Press Delete again to remove this download"); }
                             break; }
+#if ROMM_SAVESYNC
+                        case D_SAVE_UP:   upload_asset(gg,0);   break;
+                        case D_SAVE_DN:   download_asset(gg,0); break;
+                        case D_STATE_UP:  upload_asset(gg,1);   break;
+                        case D_STATE_DN:  download_asset(gg,1); break;
+#endif
                     } }
                 else if(k&HidNpadButton_B){ lmode=MODE_LIST; }
-                if(lmode==MODE_DETAIL)draw_detail(gsel,bsel); else if(g_view)draw_list_text(gsel); else draw_list(gsel);
+                }
+                if(lmode==MODE_DETAIL && gsel>=0 && gsel<g_nview) draw_detail(g_vidx[gsel],bsel);
+                else if(g_view)draw_list_text(gsel); else draw_list(gsel);
             }
         } else if(g_tab==1){               // ---------- Downloads ----------
             { int top=(g_dl.active||g_dl.state==2||g_dl.state==3)?200:90;
@@ -2595,6 +3099,16 @@ int main(int argc, char**argv){
             { int s=consume_drag(42); if(s){ dsel-=s; if(dsel<0)dsel=0; else if(dsel>g_ndlf-1)dsel=g_ndlf-1; } }
             if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(dsel<g_ndlf-1)dsel++; }
             if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(dsel>0)dsel--; }
+            if(k&HidNpadButton_Y && g_qcount>0){ clear_queue(); toast("Queue cleared"); }   // Y: drop everything still waiting
+            if(k&HidNpadButton_Minus && dsel>=0 && dsel<g_ndlf){      // Minus: delete the selected downloaded file
+                char p[256]; snprintf(p,sizeof(p),"%s/%s",g_dl_base,g_dlf[dsel]);
+                if(remove(p)==0){
+                    for(int i=dsel;i<g_ndlf-1;i++){ copy_field(g_dlf[i],sizeof(g_dlf[i]),g_dlf[i+1]); g_dlfsz[i]=g_dlfsz[i+1]; }
+                    g_ndlf--; if(dsel>g_ndlf-1)dsel=g_ndlf-1; if(dsel<0)dsel=0;
+                    refresh_installed(); toast("Deleted");
+                } else toast("Delete failed");
+            }
+            if(dsel>g_ndlf-1)dsel=g_ndlf-1; if(dsel<0)dsel=0;
             draw_downloads(dsel);
         } else if(g_fb.active){             // ---------- Folder / file browser (from Settings) ----------
             { int rows=g_fb.n+(fb_is_root(g_fb.path)?0:1);
@@ -2642,15 +3156,19 @@ int main(int argc, char**argv){
             if(k&HidNpadButton_A){
                 if(rasel==R_NRO){ g_result[0]=0; fb_open(FB_RA_NRO, g_ranro[0]?g_ranro:"sdmc:/switch"); }
                 else if(rasel==R_PLAYLIST){ g_result[0]=0; fb_open(FB_RA_PLAYLIST,g_ra_dir); }
+#if ROMM_SAVESYNC
                 else if(rasel==R_SAVES){ g_result[0]=0; fb_open(FB_RA_SAVES,g_sav_dir); }
                 else if(rasel==R_STATES){ g_result[0]=0; fb_open(FB_RA_STATES,g_sta_dir); }
+#endif
                 else if(rasel==R_CONSOLES){ g_result[0]=0; cpick_open(0); }
                 else if(rasel==R_REBUILD){ int ns=rebuild_all_playlists(); snprintf(g_result,sizeof(g_result),"Rebuilt %d playlist(s) - reload playlists in RetroArch",ns); }
+#if ROMM_SAVESYNC
                 else if(rasel>=NRSET){               // per-associated-console save/state extension
                     int c=(rasel-NRSET)/2, kind=(rasel-NRSET)%2; char slug[64]=""; csv_nth(g_ra_consoles,c,slug,sizeof(slug));
                     if(slug[0]){ char e[16]; ra_console_ext(slug,kind,e,sizeof(e));
                         char prompt[128]; snprintf(prompt,sizeof(prompt),"%s %s extension, e.g. %s",slug,kind?"state":"save",kind?".state":".srm");
                         if(ask(prompt,0,e,sizeof(e))){ ra_console_ext_set(slug,kind,e); save_config(); } } }
+#endif
             }
             if(k&HidNpadButton_B){ g_subscreen=SUB_EMU; g_result[0]=0; }
             if(g_subscreen==SUB_RA) draw_ra_settings(rasel); else draw_emu_list(emusel);
@@ -2662,9 +3180,15 @@ int main(int argc, char**argv){
             if(k&HidNpadButton_A && e>=1 && e<=g_ncust){
                 if(pssel==P_NRO){ g_result[0]=0; fb_open(FB_CUST_NRO, emu_nro(e)[0]?emu_nro(e):"sdmc:/switch"); g_fb.emu=e; }
                 else if(pssel==P_GAMES){ g_result[0]=0; fb_open(FB_CUST_GAMES, emu_games(e)[0]?emu_games(e):"sdmc:/switch"); g_fb.emu=e; }
+#if ROMM_SAVESYNC
                 else if(pssel==P_SAVES){ g_result[0]=0; fb_open(FB_CUST_SAVES, emu_sav(e)[0]?emu_sav(e):"sdmc:/switch"); g_fb.emu=e; }
                 else if(pssel==P_STATES){ g_result[0]=0; fb_open(FB_CUST_STATES, emu_sta(e)[0]?emu_sta(e):"sdmc:/switch"); g_fb.emu=e; }
+#endif
                 else if(pssel==P_CONSOLES){ g_result[0]=0; cpick_open(e); }
+#if ROMM_SAVESYNC
+                else if(pssel==P_IDMODE){ g_cust[e-1].idmode = !g_cust[e-1].idmode; save_config(); g_result[0]=0; }
+#endif
+                else if(pssel==P_MENU){ g_cust[e-1].menu = !g_cust[e-1].menu; save_config(); g_result[0]=0; }
             }
             if(k&HidNpadButton_B){ g_subscreen=SUB_EMU; g_result[0]=0; }
             if(g_cp.active) draw_cpick(); else if(g_subscreen==SUB_CUST) draw_emu_settings(g_cur_emu,pssel); else draw_emu_list(emusel);
@@ -2687,6 +3211,35 @@ int main(int argc, char**argv){
             }
             if(k&HidNpadButton_B){ g_subscreen=SUB_MAIN; g_result[0]=0; }
             if(g_subscreen==SUB_SERVER) draw_server_settings(svsel); else draw_settings(ssel);
+        } else if(g_subscreen==SUB_MISS){  // ---------- Settings > Missing downloads ----------
+            int nrows=g_nmiss+1;           // per-system rows + the "Download all" row
+            { int th=list_row_hit(96,64,g_miss_scroll,nrows); if(th>=0){ ssel=th; k|=HidNpadButton_A; g_tap=0; } }
+            if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(ssel<nrows-1)ssel++; }
+            if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(ssel>0)ssel--; }
+            if(ssel>nrows-1)ssel=nrows-1; if(ssel<0)ssel=0;
+            if(k&HidNpadButton_A){
+                if(ssel==g_nmiss){ if(g_miss_total>0){ queue_missing(); start_next();
+                        char m[96]; snprintf(m,sizeof(m),"Queued %d game(s)",g_miss_total); toast(m); } }
+                else if(g_nmiss>0){ load_missing_games(g_miss[ssel].pid); g_subscreen=SUB_MISSG; gsel=0; g_missg_scroll=0; g_result[0]=0; }
+            }
+            if(k&HidNpadButton_Y && ssel<g_nmiss){ queue_missing_pid(g_miss[ssel].pid);
+                char m[96]; snprintf(m,sizeof(m),"Queued %s",g_miss[ssel].missing==1?"1 game":"its games"); toast(m); }
+            if(k&HidNpadButton_B){ g_subscreen=SUB_MAIN; ssel=S_MISSING; g_result[0]=0; }
+            draw_miss(ssel);
+        } else if(g_subscreen==SUB_MISSG){ // ---------- Settings > Missing downloads > one system ----------
+            int nrows=g_nmg+1;             // per-game rows + the "Queue all" row
+            { int th=list_row_hit(96,58,g_missg_scroll,nrows); if(th>=0){ gsel=th; k|=HidNpadButton_A; g_tap=0; } }
+            if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(gsel<nrows-1)gsel++; }
+            if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(gsel>0)gsel--; }
+            if(gsel>nrows-1)gsel=nrows-1; if(gsel<0)gsel=0;
+            if(k&HidNpadButton_A){
+                if(gsel==g_nmg){ for(int i=0;i<g_nmg;i++) enqueue_q(g_mg[i].id,g_mg[i].name,g_mg[i].slug); start_next();
+                        char m[96]; snprintf(m,sizeof(m),"Queued %d game(s)",g_nmg); toast(m); }
+                else if(gsel<g_nmg){ enqueue_q(g_mg[gsel].id,g_mg[gsel].name,g_mg[gsel].slug); start_next();
+                        char m[96]; snprintf(m,sizeof(m),"Queued %s",g_mg[gsel].name); toast(m); }
+            }
+            if(k&HidNpadButton_B){ g_subscreen=SUB_MISS; g_result[0]=0; }
+            draw_missg(gsel);
         } else {                           // ---------- Settings (main) ----------
             { int th=list_row_hit(96,64,0,NSET); if(th>=0){ ssel=th; k|=HidNpadButton_A; g_tap=0; } }
             if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(ssel<NSET-1)ssel++; }
@@ -2697,6 +3250,8 @@ int main(int argc, char**argv){
             }
             if(k&HidNpadButton_A){
                 if(ssel==S_SERVERSETUP){ g_subscreen=SUB_SERVER; svsel=0; g_result[0]=0; }
+                else if(ssel==S_MISSING){ copy_field(g_result,sizeof(g_result),"Scanning library..."); draw_settings(ssel);
+                    scan_missing(); g_subscreen=SUB_MISS; ssel=0; g_miss_scroll=0; g_result[0]=0; }
                 else if(ssel==S_THEME){ g_theme=(g_theme+1)%NTHEMES; apply_theme(); save_config(); }
                 else if(ssel==S_EMU){ g_subscreen=SUB_EMU; emusel=0; g_result[0]=0; }
                 else if(ssel==S_UPDATE){ if(g_upd_state==2) do_update();

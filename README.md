@@ -2,7 +2,7 @@
 
 A native [RomM](https://github.com/rommapp/romm) client for the jailbroken **Nintendo Switch 2** (kaiHEN / Ounce homebrew). Browse your self-hosted RomM library on the console, download games straight to the SD card, and hand them off to your emulators from one place and yes, this works with your own switch 2 .nup files stored on your server.
 
-> **Status:** stable — **v1.02**.
+> **Status:** stable — **v1.03**.
 
 ---
 
@@ -21,8 +21,10 @@ Please don't use it, or open issues/requests, for piracy. This project won't add
 
 - **Browse your RomM library** on the console — grid view with cover art, or a compact text list with a cover thumbnail and a scrolling cover-art backdrop. Long titles scroll on hover.
 - **Game descriptions** pulled from RomM, shown on the detail screen and auto-scrolling if they're long.
-- **Fast downloads** straight to the SD card — multi-stream chunked transfers, a download queue, live progress and file size, and an installed ✓ badge on games you already have.
-- **Launch into your emulators** — *Open in emulator* routes each game to the right emulator based on which **assigned consoles** you've given it (see below).
+- **Fast downloads** straight to the SD card — multi-stream chunked transfers, a download queue that skips duplicates and games you already have, live progress and file size, and an installed ✓ badge. Files are written as `.part` and renamed only when complete, so an interrupted download is never mistaken for an installed game. On the **Downloads** tab, *Minus* deletes a file and *Y* clears the queue.
+- **Launch straight into a game** — press **RS** in the library (or *Open in emulator*) and the game boots directly: RetroArch chain-loads the matching core, SW2PS2 boots through its `launch.json`, and anything else is handed the ROM. Each emulator has a **Launch into** setting (the game, or the emulator's own menu) for launchers that can't boot a title directly. Routing follows the **assigned consoles** you've given each emulator (see below).
+- **Find what's missing** — *Settings → Missing downloads* scans every system for games on the server that aren't on your SD card yet, with per-system counts, sizes and free space, and queues one, a whole system, or everything.
+- **Search, filter & sort** — in a system press **X** to search it (or *Search all systems* from the systems list); **ZL** filters by installed state and **ZR** sorts. Search runs on the server, so it's fast on big libraries, and accented titles match their plain spelling.
 - **Add your own emulators** — a fresh install comes with RetroArch; add any other homebrew emulator yourself (Dolphin, PPSSPP, SW2PS2, a Switch `.nup` launcher, etc.) through *Settings → Emulator settings → Add a new emulator*. Each gets its own launch path, folders, and assigned consoles.
 - **Automatic file routing** — when an emulator has a Games/ISO folder set, downloads for its assigned consoles are moved there automatically (e.g. PSP ISOs into PPSSPP's folder) so the emulator can see them.
 - **Built-in updater** — *Settings → Check for updates* downloads the latest `.nro` from GitHub with a progress window and prompts you to restart into it. No more plugging the console in to move files by hand. An opt-in **beta channel** (in *Server setup*) pulls pre-release builds for testing.
@@ -95,7 +97,7 @@ This produces `romM2NX.nro`.
 
 ## Roadmap
 
-- [ ] Revive save / save-state sync once per-emulator naming is better understood (the backend already reads PS2 serials and PSP disc IDs).
+- [ ] Save / save-state sync — currently being tested on the **beta channel**, not in the stable release yet while per-emulator naming is worked out.
 - [ ] Parse `.cso` / `.chd` images (currently `.iso` / `.bin` only).
 - [ ] Handle PSP in-game folder saves.
 - [ ] Harden the updater's TLS (verify the certificate against a bundled CA store).
