@@ -1,8 +1,13 @@
 # romM2NX
 
+> ## ⚠️ Unstable branch
+> This is the **beta branch**. Features in here will either not work yet, are being tested, or may be removed. It exists purely for convenience — so I can test features over-the-air without constantly plugging my Switch 2 into a PC.
+>
+> **Want a build you can rely on? Use the [`main` branch](../../tree/main) and the [latest stable release](../../releases/latest) instead.**
+
 A native [RomM](https://github.com/rommapp/romm) client for the jailbroken **Nintendo Switch 2** (kaiHEN / Ounce homebrew). Browse your self-hosted RomM library on the console, download games straight to the SD card, and hand them off to your emulators from one place and yes, this works with your own switch 2 .nup files stored on your server.
 
-> **Status:** stable — **v1.02**.
+> **Status:** beta / testing branch — see the banner above.
 
 ---
 
