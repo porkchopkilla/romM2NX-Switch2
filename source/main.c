@@ -56,7 +56,7 @@
 #define TXT_R 0.92f
 #define TXT_G 0.93f
 #define TXT_B 0.96f
-#define ROMM_VER "1.04"
+#define ROMM_VER "1.05"
 // Save / save-state sync UI. 1 = include it (beta channel). 0 = omit the game-menu
 // Upload/Download save & state buttons and their settings rows (main 1.03 release).
 // The Makefile can override this with -DROMM_SAVESYNC=0.
@@ -73,6 +73,7 @@ static char g_resp[524288];
 static unsigned char g_img[1<<20];   // 1 MB scratch for cover downloads
 
 typedef struct { int id; char name[128]; char platform[48]; char slug[32]; char path[256];
+                 char fsname[160];                                     // RomM fs_name: the exact on-disk filename it downloads as
                  char cover[256]; GLuint tex; int texw, texh; int cover_state; int installed;
                  char desc[768]; int desc_state; long size; } Game;  // cover_state/desc_state: 0 untried,1 loaded,2 none
 static Game g_games[MAX_GAMES];
@@ -497,6 +498,7 @@ static int parse_append(const char*body){
         cJSON*jslug=cJSON_GetObjectItem(it,"platform_slug");
         copy_field(g->slug,sizeof(g->slug),cJSON_IsString(jslug)?jslug->valuestring:"");
         copy_field(g->path,sizeof(g->path),cJSON_IsString(jpath)?jpath->valuestring:"");
+        copy_field(g->fsname,sizeof(g->fsname),cJSON_IsString(jfs)?jfs->valuestring:"");   // exact download filename, for install detection
         cJSON*jsz=cJSON_GetObjectItem(it,"fs_size_bytes"); g->size=cJSON_IsNumber(jsz)?(long)jsz->valuedouble:0;
         cJSON*jcov=cJSON_GetObjectItem(it,"path_cover_small");
         copy_field(g->cover,sizeof(g->cover),cJSON_IsString(jcov)?jcov->valuestring:"");
@@ -1304,6 +1306,7 @@ static void draw_downloads(int sel){
     }
     footer_sd(g_ndlf>0 ? "Up/Down   Minus delete   Y clear queue   L/R tabs   + exit"
                        : "L/R switch tab   Up/Down scroll   + exit");
+    draw_toast();   // so the + quit and Minus delete confirmation prompts show on this screen too
     frame_end();
 }
 
@@ -1372,6 +1375,13 @@ static void hover_tip(int key,const char*desc){
 static const char* CHANGELOG =
 "romM2NX  -  what's new\n"
 "\n"
+"1.05\n"
+"- PSP/PPSSPP games now show as installed after the ISO is moved to the Games\n"
+"  folder, so they launch with RS / Open in emulator. Install detection now also\n"
+"  matches the server's exact filename, not just the display name.\n"
+"- The quit (+) and delete (Minus) confirmation prompts now show on the Downloads\n"
+"  screen, where those buttons live - they were only drawing on the library before.\n"
+"~~~\n"
 "1.04\n"
 "- IMPORTANT fix: deleting a download from the Downloads tab (Minus) now asks for\n"
 "  a second press to confirm, so a stray press can't wipe a game off your SD card.\n"
@@ -2156,22 +2166,34 @@ static int romm_latest_asset(const char*api,int rom_id,int*out_id,char*out_fname
 }
 // Find this game's downloaded ROM on the SD card (downloads/<slug>/<base>.<ext>).
 // Scan one directory for a file whose basename (extension stripped) matches base or its fat-safe form.
-static int gl_scan_dir(const char*dir,const char*base,const char*b2,char*out,int osz){
+// True if fname's stem (its name minus the final extension) equals any non-empty candidate.
+static int stem_matches(const char*fname,const char*const cands[],int nc){
+    char nm[256]; copy_field(nm,sizeof(nm),fname); char*dot=strrchr(nm,'.'); if(dot&&dot!=nm)*dot=0;
+    for(int i=0;i<nc;i++) if(cands[i][0] && !strcmp(nm,cands[i])) return 1;
+    return 0;
+}
+static int gl_scan_dir(const char*dir,const char*const cands[],int nc,char*out,int osz){
     DIR*d=opendir(dir); if(!d) return 0; struct dirent*e; int found=0;
     while((e=readdir(d))){ if(e->d_name[0]=='.') continue;
-        char nm[256]; copy_field(nm,sizeof(nm),e->d_name); char*dot=strrchr(nm,'.'); if(dot&&dot!=nm)*dot=0;
-        if(!strcmp(nm,base)||!strcmp(nm,b2)){ snprintf(out,osz,"%s/%s",dir,e->d_name); found=1; break; } }
+        if(stem_matches(e->d_name,cands,nc)){ snprintf(out,osz,"%s/%s",dir,e->d_name); found=1; break; } }
     closedir(d); return found;
 }
 static int game_local_path(const Game*g,char*out,int osz){
+    // Match the file by every name it could have been saved under: the download/display base,
+    // its FAT-sanitised form, and the exact RomM fs_name (what the downloader actually writes) +
+    // its FAT form. fs_name is the reliable key when the display name or full_path differ from
+    // the on-disk filename (e.g. PSP ISOs auto-moved into PPSSPP's Games folder).
     char base[256]; game_base(g,base,sizeof(base));
     char b2[256]; copy_field(b2,sizeof(b2),base); fat_safe_name(b2);
+    char fsb[256]=""; if(g->fsname[0]){ copy_field(fsb,sizeof(fsb),g->fsname); char*dot=strrchr(fsb,'.'); if(dot&&dot!=fsb)*dot=0; }
+    char fsb2[256]; copy_field(fsb2,sizeof(fsb2),fsb); fat_safe_name(fsb2);
+    const char*cands[4]={base,b2,fsb,fsb2}; int nc=4;
     char slug[64]; copy_field(slug,sizeof(slug),g->slug[0]?g->slug:"misc"); fat_safe_name(slug);
     char dir[400]; snprintf(dir,sizeof(dir),"%s/%s",g_dl_base,slug);
-    if(gl_scan_dir(dir,base,b2,out,osz)) return 1;
+    if(gl_scan_dir(dir,cands,nc,out,osz)) return 1;
     // PPSSPP (and any emu with a Games/ISO folder) has its disc image auto-moved there - look too.
     const char*gd=emu_games(emu_for_game(g));
-    if(gd[0] && gl_scan_dir(gd,base,b2,out,osz)) return 1;
+    if(gd[0] && gl_scan_dir(gd,cands,nc,out,osz)) return 1;
     return 0;
 }
 // Mark every loaded game as installed-or-not by checking the download folder once.

@@ -2,7 +2,7 @@
 
 A native [RomM](https://github.com/rommapp/romm) client for the jailbroken **Nintendo Switch 2** (kaiHEN / Ounce homebrew). Browse your self-hosted RomM library on the console, download games straight to the SD card, and hand them off to your emulators from one place and yes, this works with your own switch 2 .nup files stored on your server.
 
-> **Status:** stable — **v1.04**.
+> **Status:** stable — **v1.05**.
 
 ---
 
