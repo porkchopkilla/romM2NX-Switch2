@@ -56,7 +56,7 @@
 #define TXT_R 0.92f
 #define TXT_G 0.93f
 #define TXT_B 0.96f
-#define ROMM_VER "1.02"
+#define ROMM_VER "1.03-beta1"
 #define DIM_R 0.55f
 #define DIM_G 0.58f
 #define DIM_B 0.66f
@@ -75,6 +75,17 @@ static int  g_total = 0;      // total games the server reports for this platfor
 static int  g_offset = 0;     // next offset to request (lazy paging)
 static int  g_cur_pid = 0;    // current platform id
 static int  g_texcount = 0;   // loaded cover textures (capped by MAX_TEX)
+// ---- library view: search / sort / filter over g_games -----------------------
+// g_vidx maps on-screen positions -> indices into g_games; the library list and
+// its selection index (gsel) work in this view space, rebuilt by rebuild_view().
+static char g_search[64] = "";   // case-insensitive name substring; "" = no filter
+static int  g_sort   = 0;        // 0 = name A-Z, 1 = name Z-A, 2 = installed first
+static int  g_filter = 0;        // 0 = all, 1 = installed only, 2 = not installed
+static int  g_vidx[MAX_GAMES];
+static int  g_nview  = 0;
+static const char* SORT_NAMES[3]   = {"A-Z","Z-A","Installed first"};
+static const char* FILTER_NAMES[3] = {"All","Installed","Not installed"};
+static void rebuild_view(void);   // defined below; called after each load
 
 #define NTHEMES 15
 // the first five keep their old slots so a saved theme index still means the same color
@@ -413,6 +424,7 @@ static int http_post_file(const char*host,const char*port,const char*path,const 
 }
 
 typedef void (*ProgCb)(const char*name,long done,long total);
+static void fat_safe_name(char*s);   // defined below; used by the single-stream downloader too
 
 static long http_download(const char*host,const char*port,const char*path,const char*auth,
                           const char*save_dir,const char*fallback,const char*dlname,ProgCb cb){
@@ -429,7 +441,7 @@ static long http_download(const char*host,const char*port,const char*path,const 
     if(cd){ const char*fn=ci_find(cd,"filename="); if(fn){ fn+=strlen("filename="); if(*fn=='"')fn++; int j=0;
         while(*fn&&*fn!='"'&&*fn!=';'&&*fn!='\r'&&*fn!='\n'&&j<(int)sizeof(fname)-1) fname[j++]=*fn++; fname[j]=0; } }
     if(!fname[0])copy_field(fname,sizeof(fname),fallback); url_decode(fname);
-    for(char*q=fname;*q;q++) if(*q=='/'||*q=='\\')*q='_'; if(!fname[0])copy_field(fname,sizeof(fname),"download.bin");
+    fat_safe_name(fname); if(!fname[0])copy_field(fname,sizeof(fname),"download.bin");
     char full[384]; snprintf(full,sizeof(full),"%s/%s",save_dir,fname);
     FILE*out=fopen(full,"wb"); if(!out){logline("cannot open %s",full); close(sock); return -1;}
     logline("saving as %s",fname);
@@ -537,7 +549,8 @@ static int load_games_for_platform(int pid, const char*pname){
     if(!status_is_200(g_resp)){logline("roms not 200"); return -1;}
     char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
     int added=parse_append(body); if(added<0){logline("parse failed"); return -1;}
-    g_offset=g_ngames; logline("Loaded %d of %d games",g_ngames,g_total); return g_ngames;
+    g_offset=g_ngames; g_search[0]=0; rebuild_view();   // fresh platform: clear any stale search, build the view
+    logline("Loaded %d of %d games",g_ngames,g_total); return g_ngames;
 }
 
 // Fetch the next page for the current platform and append. Returns # added.
@@ -548,8 +561,34 @@ static int load_more(void){
     int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0) return 0;
     if(!status_is_200(g_resp)) return 0;
     char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
-    int added=parse_append(body); if(added>0){ g_offset+=added; logline("Loaded more: %d of %d",g_ngames,g_total); }
+    int added=parse_append(body); if(added>0){ g_offset+=added; logline("Loaded more: %d of %d",g_ngames,g_total); rebuild_view(); }
     return added;
+}
+// Pull every remaining page for this platform, so search/sort/filter see the whole set.
+static void load_all_pages(void){ int guard=0; while(g_ngames<g_total && g_ngames<MAX_GAMES && guard<500){ if(load_more()<=0) break; guard++; } }
+
+static int vcmp(const void*a,const void*b){     // comparator over g_games indices
+    const Game*ga=&g_games[*(const int*)a], *gb=&g_games[*(const int*)b];
+    if(g_sort==2 && ga->installed!=gb->installed) return gb->installed - ga->installed;   // installed first
+    int c=strcasecmp(ga->name,gb->name); return g_sort==1 ? -c : c;
+}
+// Case-insensitive substring test (ASCII), avoiding a ctype.h dependency.
+static int name_matches(const char*name,const char*lq){
+    if(!lq[0]) return 1;
+    char nm[192]; int j=0; for(const char*p=name;*p&&j<191;p++){ char c=*p; if(c>='A'&&c<='Z')c+=32; nm[j++]=c; } nm[j]=0;
+    return strstr(nm,lq)!=NULL;
+}
+// Rebuild g_vidx from g_games applying the current filter + search, then sort.
+static void rebuild_view(void){
+    char lq[64]; int q=0; for(const char*p=g_search;*p&&q<63;p++){ char c=*p; if(c>='A'&&c<='Z')c+=32; lq[q++]=c; } lq[q]=0;
+    g_nview=0;
+    for(int i=0;i<g_ngames;i++){
+        if(g_filter==1 && !g_games[i].installed) continue;
+        if(g_filter==2 &&  g_games[i].installed) continue;
+        if(!name_matches(g_games[i].name,lq)) continue;
+        g_vidx[g_nview++]=i;
+    }
+    if(g_nview>1) qsort(g_vidx,g_nview,sizeof(int),vcmp);
 }
 
 // ------------------------------------------------------------------ GLES UI
@@ -745,6 +784,21 @@ static void footer(const char*hints){
 
 static int visible_rows(void){ return (int)((g_h-74-48-10) / 46); }
 
+// Shared header/footer for both library views, showing count + sort/filter/search state.
+static void lib_subtitle(char*buf,int n){
+    int o=snprintf(buf,n,"%s   %d/%d   %s",g_cur_platform,g_nview,g_total,SORT_NAMES[g_sort]);
+    if(g_filter && o<n-2) o+=snprintf(buf+o,n-o,"   %s",FILTER_NAMES[g_filter]);
+    if(g_search[0] && o<n-2) snprintf(buf+o,n-o,"   \"%s\"",g_search);
+}
+static const char* lib_hints(void){ return "A open   X search   ZL filter   ZR sort   Y view   B systems   L/R tabs"; }
+// Centered message used when a search/filter leaves nothing to show.
+static void draw_empty_library(void){
+    const char*m = g_search[0] ? "No games match your search." : (g_filter==1?"No installed games here yet.":(g_filter==2?"Everything here is already installed.":"No games."));
+    text(&g_font, g_w*0.5f-text_w(&g_font,m)*0.5f, g_h*0.45f, m, g_w-80, DIM_R,DIM_G,DIM_B,1.0f);
+    const char*m2 = "X search   ZL filter   ZR sort";
+    text(&g_small, g_w*0.5f-text_w(&g_small,m2)*0.5f, g_h*0.45f+34, m2, g_w-80, DIM_R,DIM_G,DIM_B,1.0f);
+}
+
 static void draw_list(int sel){
     int cols=GRID_COLS; float marginx=40, top=92;
     float availw=g_w-2*marginx; float cellw=availw/cols;
@@ -755,11 +809,12 @@ static void draw_list(int sel){
     g_grid_scroll=scrollrow;
     float target=scrollrow*cellh;                               // ease the pixel offset toward the target row
     g_grid_px += (target-g_grid_px)*0.30f; if(fabsf(target-g_grid_px)<0.5f) g_grid_px=target;
-    char sub[96]; snprintf(sub,sizeof(sub),"%s   %d/%d games",g_cur_platform,g_ngames,g_total);
+    char sub[128]; lib_subtitle(sub,sizeof(sub));
     frame_begin(); topbar(sub);
+    if(g_nview==0){ draw_empty_library(); footer(lib_hints()); draw_toast(); frame_end(); return; }
     float viewbot=g_h-48; int scy=(int)(g_h-viewbot), sch=(int)(viewbot-top); if(sch<0)sch=0;
-    for(int i=0;i<g_ngames;i++){ int r=i/cols,c=i%cols;
-        float cx=marginx+c*cellw+10; float cy=top+r*cellh-g_grid_px; Game*g=&g_games[i];
+    for(int v=0;v<g_nview;v++){ int r=v/cols,c=v%cols;
+        float cx=marginx+c*cellw+10; float cy=top+r*cellh-g_grid_px; Game*g=&g_games[g_vidx[v]];
         if(cy+cellh<top-cellh || cy>viewbot) continue;          // cull rows fully outside the view
         glEnable(GL_SCISSOR_TEST); glScissor(0,scy,g_w,sch);    // (re)assert each item: text_scroll disables it
         if(g->cover_state==1&&g->tex){
@@ -769,14 +824,14 @@ static void draw_list(int sel){
             draw_image(cx+(coverw-dw)*0.5f, cy+(coverh-dh)*0.5f, dw, dh, g->tex);
         } else { rect(cx,cy,coverw,coverh,PANEL_R,PANEL_G,PANEL_B,1.0f);
                text(&g_font,cx+8,cy+coverh*0.5f,g->name,coverw-16,DIM_R,DIM_G,DIM_B,1.0f); }
-        if(i==sel){ float t=4;
+        if(v==sel){ float t=4;
             rect(cx-t,cy-t,coverw+2*t,t,g_acc[0],g_acc[1],g_acc[2],1);
             rect(cx-t,cy+coverh,coverw+2*t,t,g_acc[0],g_acc[1],g_acc[2],1);
             rect(cx-t,cy-t,t,coverh+2*t,g_acc[0],g_acc[1],g_acc[2],1);
             rect(cx+coverw,cy-t,t,coverh+2*t,g_acc[0],g_acc[1],g_acc[2],1); }
         if(g->installed) draw_installed_badge(cx,cy,coverw);    // green check for downloaded games
         float tb=cy+coverh+22;
-        if(i==sel) text_scroll(&g_font,cx,tb,coverw, cy+coverh+2,30, g->name, 1.0f,1.0f,1.0f,1.0f, now_sec());
+        if(v==sel) text_scroll(&g_font,cx,tb,coverw, cy+coverh+2,30, g->name, 1.0f,1.0f,1.0f,1.0f, now_sec());
         else       text(&g_font,cx,tb,g->name,coverw,TXT_R,TXT_G,TXT_B,1.0f);
     }
     glDisable(GL_SCISSOR_TEST);
@@ -784,12 +839,12 @@ static void draw_list(int sel){
         if(g_qcount>0) snprintf(fs,sizeof(fs),"Downloading %s  %d%%   (+%d queued)",g_dl.name,pct,g_qcount);
         else snprintf(fs,sizeof(fs),"Downloading %s  %d%%   (Downloads tab)",g_dl.name,pct);
         footer(fs); }
-    else footer("D-pad move   A open   B systems   Y list view   L/R tabs");
+    else footer(lib_hints());
     draw_toast();
     frame_end();
     // lazily load one visible cover per frame so the UI stays responsive
-    for(int r=scrollrow;r<scrollrow+visrows;r++) for(int c=0;c<cols;c++){ int i=r*cols+c;
-        if(i<g_ngames && g_games[i].cover_state==0){ load_cover(&g_games[i]); return; } }
+    for(int r=scrollrow;r<scrollrow+visrows;r++) for(int c=0;c<cols;c++){ int v=r*cols+c;
+        if(v<g_nview && g_games[g_vidx[v]].cover_state==0){ load_cover(&g_games[g_vidx[v]]); return; } }
 }
 
 // Alternate library view: a vertical text list with a small cover thumbnail per row.
@@ -801,14 +856,15 @@ static void draw_list_text(int sel){
     int vis=(int)((g_h-48-top)/rowh); if(vis<1)vis=1;
     int scroll=g_grid_scroll;
     if(sel<scroll)scroll=sel; if(sel>=scroll+vis)scroll=sel-vis+1; if(scroll<0)scroll=0; g_grid_scroll=scroll;
-    char sub[96]; snprintf(sub,sizeof(sub),"%s   %d/%d games",g_cur_platform,g_ngames,g_total);
+    char sub[128]; lib_subtitle(sub,sizeof(sub));
     frame_begin();
-    if(sel>=0 && sel<g_ngames) draw_cover_bg(&g_games[sel]);   // foggy backdrop of the selected cover
+    if(sel>=0 && sel<g_nview) draw_cover_bg(&g_games[g_vidx[sel]]);   // foggy backdrop of the selected cover
     topbar(sub);
+    if(g_nview==0){ draw_empty_library(); footer(lib_hints()); draw_toast(); frame_end(); return; }
     float thumbw=46, thumbh=thumbw*1.35f;
-    for(int i=scroll;i<g_ngames && i<scroll+vis;i++){ Game*g=&g_games[i];
-        float ry=top+(i-scroll)*rowh;
-        if(i==sel) rect(marginx-10,ry-2,g_w-2*marginx+20,rowh-6,g_acc[0],g_acc[1],g_acc[2],0.22f);
+    for(int v=scroll;v<g_nview && v<scroll+vis;v++){ Game*g=&g_games[g_vidx[v]];
+        float ry=top+(v-scroll)*rowh;
+        if(v==sel) rect(marginx-10,ry-2,g_w-2*marginx+20,rowh-6,g_acc[0],g_acc[1],g_acc[2],0.22f);
         float tx=marginx+4, ty=ry+3;
         if(g->cover_state==1&&g->tex){ rect(tx,ty,thumbw,thumbh,0.05f,0.05f,0.07f,1.0f);
             float iw=(float)g->texw,ih=(float)g->texh; if(iw<1)iw=1; if(ih<1)ih=1;
@@ -817,20 +873,20 @@ static void draw_list_text(int sel){
         } else rect(tx,ty,thumbw,thumbh,PANEL_R,PANEL_G,PANEL_B,1.0f);
         if(g->installed) draw_installed_badge(tx,ty,thumbw);
         float namex=tx+thumbw+18, namey=ry+rowh*0.5f+g_font.px*0.34f;
-        if(i==sel) text_scroll(&g_font,namex,namey,g_w-namex-marginx, ry, rowh-6, g->name,1.0f,1.0f,1.0f,1.0f, now_sec());
+        if(v==sel) text_scroll(&g_font,namex,namey,g_w-namex-marginx, ry, rowh-6, g->name,1.0f,1.0f,1.0f,1.0f, now_sec());
         else       text(&g_font,namex,namey,g->name,g_w-namex-marginx,TXT_R,TXT_G,TXT_B,1.0f);
     }
     if(g_dl.active){ char fs[200]; int pct=g_dl.total>0?(int)(100.0*(double)g_dl.done/g_dl.total):0;
         snprintf(fs,sizeof(fs),"Downloading %s  %d%%",g_dl.name,pct); footer(fs); }
-    else footer("D-pad move   A open   B systems   Y grid view   L/R tabs");
+    else footer(lib_hints());
     draw_toast();
     frame_end();
-    for(int i=scroll;i<g_ngames && i<scroll+vis;i++) if(g_games[i].cover_state==0){ load_cover(&g_games[i]); break; }
+    for(int v=scroll;v<g_nview && v<scroll+vis;v++) if(g_games[g_vidx[v]].cover_state==0){ load_cover(&g_games[g_vidx[v]]); break; }
 }
 static int list_text_hit(void){
     if(!g_tap) return -1; if(g_tapy<LV_TOP) return -1;
-    int rrel=(int)((g_tapy-LV_TOP)/LV_ROWH); int i=g_grid_scroll+rrel;
-    if(i<0||i>=g_ngames) return -1; return i;
+    int rrel=(int)((g_tapy-LV_TOP)/LV_ROWH); int v=g_grid_scroll+rrel;
+    if(v<0||v>=g_nview) return -1; return v;
 }
 
 // Soft, darkened wash of the cover filling the space between the top and bottom
@@ -1201,6 +1257,12 @@ static void hover_tip(int key,const char*desc){
 static const char* CHANGELOG =
 "romM2NX  -  what's new\n"
 "\n"
+"1.03-beta1  (BETA)\n"
+"- Library search: press X to filter the current system by name.\n"
+"- Filter (ZL): All / Installed / Not installed.  Sort (ZR): A-Z / Z-A / Installed first.\n"
+"- Fixed downloads failing for titles with special characters (e.g. an en-dash in\n"
+"  the name) - filenames are now cleaned to safe characters before saving.\n"
+"~~~\n"
 "1.02\n"
 "- New Server setup menu gathers the server address, login, download folder,\n"
 "  a Test server connection button, and the update channel in one place.\n"
@@ -1208,7 +1270,6 @@ static const char* CHANGELOG =
 "  Check for updates row shows when you're on beta.\n"
 "- First-run setup: on first launch romM2NX asks for your server (and checks it\n"
 "  is reachable), then your username and password. Clear saved login brings it back.\n"
-"~~~\n"
 "1.01\n"
 "- Updates now show a download progress window, then prompt you to restart\n"
 "  straight into the new version - no more manual file copying.\n"
@@ -1509,6 +1570,7 @@ static void fat_safe_name(char*s){
     for(int i=0; s[i] && o<250; i++){ unsigned char c=(unsigned char)s[i];
         if(c==':'){ if(o>0 && out[o-1]!=' ') out[o++]=' '; out[o++]='-'; }
         else if(c=='/'||c=='\\'||c=='*'||c=='?'||c=='"'||c=='<'||c=='>'||c=='|'||c<32) out[o++]='_';
+        else if(c>=0x80){ if(o==0||out[o-1]!='_') out[o++]='_'; }   // non-ASCII (e.g. en-dash in a title): collapse a byte-run to one '_'
         else out[o++]=(char)c; }
     while(o>0 && (out[o-1]==' '||out[o-1]=='.')) o--;     // no trailing space or dot
     out[o]=0; strcpy(s,out);
@@ -1929,6 +1991,7 @@ static int game_local_path(const Game*g,char*out,int osz){
 static void refresh_installed(void){
     char tmp[700];
     for(int i=0;i<g_ngames;i++) g_games[i].installed = game_local_path(&g_games[i],tmp,sizeof(tmp)) ? 1 : 0;
+    rebuild_view();   // keep the view (and any "Installed" filter) consistent with install state
 }
 // Pull the newest save (kind 0) / state (kind 1) from the server into the local folder.
 __attribute__((unused)) static void download_asset(const Game*g,int kind){
@@ -2156,7 +2219,7 @@ static void pump_download(void){
           } }
     }
     scan_downloads();
-    refresh_installed();   // a game may have just become installed -> update its grid badge
+    refresh_installed(); rebuild_view();   // a game may have just become installed -> update badge + any installed filter
 }
 
 // ---- folder browser (SD card only) ----------------------------------------
@@ -2372,7 +2435,7 @@ static int grid_hit(void){
     if(g_tapy<top || g_tapx<marginx || g_tapx>=g_w-marginx) return -1;
     int c=(int)((g_tapx-marginx)/cellw); if(c<0||c>=cols) return -1;
     int rrel=(int)((g_tapy-top)/cellh); if(rrel<0||rrel>=visrows) return -1;
-    int i=(g_grid_scroll+rrel)*cols+c; return (i>=0 && i<g_ngames)?i:-1;
+    int v=(g_grid_scroll+rrel)*cols+c; return (v>=0 && v<g_nview)?v:-1;
 }
 static int detail_hit(void){      // mirrors draw_detail's button grid
     if(!g_tap) return -1;
@@ -2549,32 +2612,57 @@ int main(int argc, char**argv){
                 draw_platforms(psel);
             } else if(lmode==MODE_LIST){
                 if(k&HidNpadButton_Y){ g_view^=1; }           // toggle cover grid <-> text list
+                // --- search / sort / filter (operate on the whole system, so pull all pages first) ---
+                if(k&HidNpadButton_X){                         // X: edit the name search ("" clears it)
+                    load_all_pages(); refresh_installed();
+                    char q[64]; copy_field(q,sizeof(q),g_search);
+                    if(ask("Search this system by name (leave blank to clear)",0,q,sizeof(q))) copy_field(g_search,sizeof(g_search),q);
+                    rebuild_view(); gsel=0; g_grid_scroll=0; g_grid_px=0;
+                }
+                if(k&HidNpadButton_ZL){                        // ZL: cycle filter All -> Installed -> Not installed
+                    load_all_pages(); refresh_installed();
+                    int cur=(gsel>=0&&gsel<g_nview)?g_vidx[gsel]:-1;
+                    g_filter=(g_filter+1)%3; rebuild_view();
+                    gsel=0; for(int v=0;v<g_nview;v++) if(g_vidx[v]==cur){ gsel=v; break; }
+                    g_grid_scroll=0; g_grid_px=0; toast(FILTER_NAMES[g_filter]);
+                }
+                if(k&HidNpadButton_ZR){                        // ZR: cycle sort A-Z -> Z-A -> Installed first
+                    load_all_pages(); refresh_installed();
+                    int cur=(gsel>=0&&gsel<g_nview)?g_vidx[gsel]:-1;
+                    g_sort=(g_sort+1)%3; rebuild_view();
+                    gsel=0; for(int v=0;v<g_nview;v++) if(g_vidx[v]==cur){ gsel=v; break; }
+                    g_grid_scroll=0; g_grid_px=0; toast(SORT_NAMES[g_sort]);
+                }
                 if(g_view){                                    // text list: one column, up/down by 1
                     { int th=list_text_hit(); if(th>=0){ gsel=th; k|=HidNpadButton_A; g_tap=0; } }
-                    { int s=consume_drag(LV_ROWH); if(s){ gsel-=s; if(gsel<0)gsel=0; else if(gsel>g_ngames-1)gsel=g_ngames-1; } }
-                    if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(gsel<g_ngames-1)gsel++; }
-                    if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(gsel>0)gsel--; }
-                    if(gsel >= g_ngames - 8){ if(load_more()>0) refresh_installed(); }
+                    { int s=consume_drag(LV_ROWH); if(s){ gsel-=s; } }
+                    if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ gsel++; }
+                    if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ gsel--; }
+                    if(gsel >= g_nview - 8){ if(load_more()>0) refresh_installed(); }
                 } else {                                       // cover grid
                     { int th=grid_hit(); if(th>=0){ gsel=th; k|=HidNpadButton_A; g_tap=0; } }
-                    { float ch=((g_w-80)/(float)GRID_COLS-20)*1.35f+42; int s=consume_drag(ch); if(s){ gsel-=s*GRID_COLS; if(gsel<0)gsel=0; else if(gsel>g_ngames-1)gsel=g_ngames-1; } }
-                    if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){ if(gsel<g_ngames-1)gsel++; }
-                    if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){ if(gsel>0)gsel--; }
-                    if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(gsel+GRID_COLS<g_ngames)gsel+=GRID_COLS; }
+                    { float ch=((g_w-80)/(float)GRID_COLS-20)*1.35f+42; int s=consume_drag(ch); if(s){ gsel-=s*GRID_COLS; } }
+                    if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){ gsel++; }
+                    if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){ gsel--; }
+                    if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(gsel+GRID_COLS<g_nview)gsel+=GRID_COLS; }
                     if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(gsel-GRID_COLS>=0)gsel-=GRID_COLS; }
-                    if(gsel >= g_ngames - 2*GRID_COLS){ if(load_more()>0) refresh_installed(); }
+                    if(gsel >= g_nview - 2*GRID_COLS){ if(load_more()>0) refresh_installed(); }
                 }
-                if(k&HidNpadButton_A){ lmode=MODE_DETAIL; bsel=D_DOWNLOAD; g_detail_open_t=now_sec(); }
+                if(gsel>g_nview-1)gsel=g_nview-1; if(gsel<0)gsel=0;   // clamp to the (possibly filtered) view
+                if((k&HidNpadButton_A) && g_nview>0){ lmode=MODE_DETAIL; bsel=D_DOWNLOAD; g_detail_open_t=now_sec(); }
                 if(k&HidNpadButton_B){ lmode=MODE_PLATFORMS; }
                 if(g_view) draw_list_text(gsel); else draw_list(gsel);
             } else {  // MODE_DETAIL — navigable buttons: Download / Open in emulator + full-width Delete
+                if(gsel<0||gsel>=g_nview){ lmode=MODE_LIST; }   // the view shifted under us (e.g. a filter hid this game)
+                else {
+                Game*gg=&g_games[g_vidx[gsel]];
                 { int th=detail_hit(); if(th>=0){ bsel=th; k|=HidNpadButton_A; g_tap=0; } }
                 if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){  if(bsel==D_PLAY) bsel=D_DOWNLOAD; }
                 if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){ if(bsel==D_DOWNLOAD) bsel=D_PLAY; }
                 if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){    if(bsel==D_DELETE) bsel=D_DOWNLOAD; }
                 if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(bsel!=D_DELETE) bsel=D_DELETE; }
                 if(bsel!=D_DELETE) g_del_confirm_until=0;           // leaving Delete cancels the pending confirm
-                if(k&HidNpadButton_A){ Game*gg=&g_games[gsel];
+                if(k&HidNpadButton_A){
                     switch(bsel){
                         case D_DOWNLOAD: enqueue_dl(gg);
                             toast(g_dl.active ? "Added to the download queue - see the Downloads tab"
@@ -2582,12 +2670,15 @@ int main(int argc, char**argv){
                         case D_PLAY:     launch_game(gg);       break;
                         case D_DELETE: { char rp[700];
                             if(!game_local_path(gg,rp,sizeof(rp))){ toast("Nothing to delete - not downloaded"); break; }
-                            if(now_sec()<g_del_confirm_until){ g_del_confirm_until=0; delete_game(gg); }
+                            if(now_sec()<g_del_confirm_until){ g_del_confirm_until=0; delete_game(gg); refresh_installed(); rebuild_view();
+                                if(gsel>=g_nview)gsel=g_nview-1; if(gsel<0)gsel=0; if(g_nview==0)lmode=MODE_LIST; }
                             else { g_del_confirm_until=now_sec()+4.0; toast("Press Delete again to remove this download"); }
                             break; }
                     } }
                 else if(k&HidNpadButton_B){ lmode=MODE_LIST; }
-                if(lmode==MODE_DETAIL)draw_detail(gsel,bsel); else if(g_view)draw_list_text(gsel); else draw_list(gsel);
+                }
+                if(lmode==MODE_DETAIL && gsel>=0 && gsel<g_nview) draw_detail(g_vidx[gsel],bsel);
+                else if(g_view)draw_list_text(gsel); else draw_list(gsel);
             }
         } else if(g_tab==1){               // ---------- Downloads ----------
             { int top=(g_dl.active||g_dl.state==2||g_dl.state==3)?200:90;
