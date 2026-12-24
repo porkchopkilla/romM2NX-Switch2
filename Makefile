@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-or-later
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 #---------------------------------------------------------------------------------
@@ -23,7 +23,7 @@ INCLUDES	:=	include
 # Homebrew metadata (shown in the homebrew menu)
 APP_TITLE	:=	romM2NX
 APP_AUTHOR	:=	porkchopkiller
-APP_VERSION	:=	1.06
+APP_VERSION	:=	2.0.0
 
 # 256x256 JPEG shown as the app tile in the homebrew menu.
 ICON		:=	icon.jpg
@@ -34,7 +34,7 @@ ICON		:=	icon.jpg
 DEFINES	:=	-D__SWITCH2__
 ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
 
-CFLAGS	:=	-g -Wall -O2 -ffunction-sections \
+CFLAGS	:=	-g -Wall -Wno-misleading-indentation -Wno-format-truncation -Wno-stringop-truncation -O2 -ffunction-sections \
 			$(ARCH) $(DEFINES)
 
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__
@@ -154,12 +154,20 @@ DEPENDS	:=	$(OFILES:.o=.d)
 # main targets
 #---------------------------------------------------------------------------------
 all	:	$(OUTPUT).nro
+	@# The loader only understands RELATIVE fix-ups; anything else stops the app at launch with error 2345-0001.
+	@if $(PREFIX)readelf -rW $(OUTPUT).elf | grep "R_AARCH64_" | grep -v "R_AARCH64_RELATIVE\|R_AARCH64_NONE" | head -3 | grep .; then \
+		echo "*** WARNING: this build would fail to launch with error 2345-0001 (see the lines above)."; \
+		echo "*** Run 'make clean && make'. If it's still here, update the devkit's packages."; \
+	else echo "launch check: ok"; fi
 
 $(OUTPUT).nro	:	$(OUTPUT).elf $(OUTPUT).nacp
 
 $(OUTPUT).elf	:	$(OFILES)
 
 $(OFILES_SRC)	: $(HFILES_BIN)
+
+# the platform icons are linked in by icons.c
+icons.o	:	$(TOPDIR)/assets/icons.pak
 
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data

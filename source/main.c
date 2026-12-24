@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Author: porkchopkiller
 // romM2NX — a native RomM client for the jailbroken Switch 2 (kaiHEN / Ounce).
-// GLES UI (dark RomM theme) with system-font text. Backend: config, auth, browse,
-// parallel chunked ROM download, plus save / save-state upload to the RomM server.
+// GLES UI with selectable looks. Backend: config, auth, browse, parallel chunked ROM download,
+// save / save-state sync (formats in sv_fmt.c, emulators in sv_emu.c) and launching.
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -26,6 +26,8 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include "cJSON.h"
+#include "icons.h"
+#include "sv_emu.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
@@ -47,26 +49,7 @@
 #define MAX_TEX     256
 #define GRID_COLS   6
 
-// ---- RomM-ish dark theme colors (0..1) ----
-#define BG_R 0.075f
-#define BG_G 0.082f
-#define BG_B 0.102f
-#define PANEL_R 0.12f
-#define PANEL_G 0.13f
-#define PANEL_B 0.16f
-#define TXT_R 0.92f
-#define TXT_G 0.93f
-#define TXT_B 0.96f
-#define ROMM_VER "1.06"
-// Save / save-state sync UI. 1 = include it (beta channel). 0 = omit the game-menu
-// Upload/Download save & state buttons and their settings rows (main 1.03 release).
-// The Makefile can override this with -DROMM_SAVESYNC=0.
-#ifndef ROMM_SAVESYNC
-#define ROMM_SAVESYNC 0
-#endif
-#define DIM_R 0.55f
-#define DIM_G 0.58f
-#define DIM_B 0.66f
+#define ROMM_VER "2.0.0"
 
 // ------------------------------------------------------------------ backend
 static char g_host[128] = "", g_port[8] = "", g_user[64] = "", g_pass[64] = "";
@@ -76,7 +59,7 @@ static unsigned char g_img[1<<20];   // 1 MB scratch for cover downloads
 typedef struct { int id; char name[128]; char platform[48]; char slug[32]; char path[256];
                  char fsname[160];                                     // RomM fs_name: the exact on-disk filename it downloads as
                  char cover[256]; GLuint tex; int texw, texh; int cover_state; int installed;
-                 char desc[768]; int desc_state; long size; } Game;  // cover_state/desc_state: 0 untried,1 loaded,2 none
+                 char desc[1024]; int desc_state; long size; float tint[3]; } Game;  // cover_state/desc_state: 0 untried,1 loaded,2 none
 static Game g_games[MAX_GAMES];
 static int  g_ngames = 0;
 static int  g_total = 0;      // total games the server reports for this platform
@@ -89,6 +72,8 @@ static int  g_texcount = 0;   // loaded cover textures (capped by MAX_TEX)
 static char g_search[64]  = "";  // current search term ("" = none); drives the server-side search query
 static char g_searchq[192]= "";  // the "&search_term=..." URL fragment built from g_search
 static int  g_sort   = 0;        // 0 = name A-Z, 1 = name Z-A, 2 = installed first
+static int  g_look = 0, g_accent = -1;   // the style, and an accent colour (-1 = the look's own)
+static int  g_pview = 0;                 // systems screen: 0 cards, 1 list
 static int  g_filter = 0;        // 0 = all, 1 = installed only, 2 = not installed
 static int  g_vidx[MAX_GAMES];
 static int  g_nview  = 0;
@@ -96,14 +81,15 @@ static const char* SORT_NAMES[3]   = {"A-Z","Z-A","Installed first"};
 static const char* FILTER_NAMES[3] = {"All","Installed","Not installed"};
 static void rebuild_view(void);   // defined below; called after each load
 
-#define NTHEMES 15
-// the first five keep their old slots so a saved theme index still means the same color
+#define NTHEMES 20
+// the order is saved in config.ini, so only ever add to the end
 static const float THEMES[NTHEMES][3] = {
     {0.47f,0.40f,0.92f},{0.20f,0.55f,0.95f},{0.90f,0.33f,0.42f},{0.24f,0.74f,0.55f},{0.95f,0.60f,0.20f},
     {0.10f,0.66f,0.66f},{0.93f,0.42f,0.71f},{0.96f,0.82f,0.25f},{0.30f,0.80f,0.95f},{0.33f,0.30f,0.75f},
-    {0.62f,0.85f,0.25f},{0.75f,0.12f,0.24f},{0.85f,0.65f,0.13f},{0.45f,0.52f,0.60f},{0.92f,0.92f,0.95f} };
+    {0.62f,0.85f,0.25f},{0.75f,0.12f,0.24f},{0.85f,0.65f,0.13f},{0.45f,0.52f,0.60f},{0.92f,0.92f,0.95f},
+    {0.98f,0.45f,0.36f},{0.45f,0.95f,0.72f},{0.72f,0.58f,0.98f},{0.98f,0.20f,0.60f},{0.60f,0.40f,0.28f} };
 static const char* THEME_NAMES[NTHEMES] = {"Purple","Blue","Red","Green","Orange",
-    "Teal","Pink","Yellow","Cyan","Indigo","Lime","Crimson","Gold","Slate","White"};
+    "Teal","Pink","Yellow","Cyan","Indigo","Lime","Crimson","Gold","Slate","White","Coral","Mint","Lavender","Magenta","Cocoa"};
 static float g_acc[3] = {0.47f,0.40f,0.92f};
 static float g_on[3]  = {1.0f,1.0f,1.0f};   // text color that stays legible on top of the accent
 static int   g_theme = 0;
@@ -170,7 +156,7 @@ static DL g_dl = { .sock=-1 };
 typedef struct { int id; char name[128]; char slug[32]; } QItem;
 static QItem g_queue[MAX_QUEUE]; static int g_qhead=0, g_qcount=0;
 
-typedef enum { MODE_MENU, MODE_PLATFORMS, MODE_LIST, MODE_DETAIL, MODE_RESULT } Mode;
+typedef enum { MODE_MENU, MODE_PLATFORMS, MODE_LIST, MODE_DETAIL, MODE_SAVES, MODE_RESULT } Mode;
 static char g_result[256] = "";
 
 #define MAX_PLATFORMS 128
@@ -193,7 +179,8 @@ static void logline(const char *fmt, ...) {
 
 static void copy_field(char *dst, int n, const char *src) {
     if (!src) src = "";
-    strncpy(dst, src, n - 1); dst[n - 1] = 0;
+    if (dst == src || n <= 0) return;
+    size_t l = strnlen(src, (size_t)n - 1); memmove(dst, src, l); dst[l] = 0;
 }
 static void toast(const char *msg) { copy_field(g_toast, sizeof(g_toast), msg); g_toast_until = now_sec() + 4.5; }
 
@@ -225,48 +212,8 @@ static const char* emu_name(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].name :
 static const char* emu_nro(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].nro : g_ranro; }
 static const char* emu_sav(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].sav : g_sav_dir; }
 static const char* emu_sta(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].sta : g_sta_dir; }
-static const char* emu_playlist(int e){ return (e>=1&&e<=g_ncust)?"" : g_ra_dir; }
-static const char* emu_saveext(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].saveext : ".srm"; }
-static const char* emu_stateext(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].stateext : ".state"; }
-// Save-naming mode: 0 = by ROM filename (RetroArch, SW2 family, Dolphin, melonDS), 1 = by disc/game id (PPSSPP).
-static int emu_idmode(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].idmode : 0; }   // RetroArch = filename
 static int emu_menu(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].menu : 0; }        // 0 = boot into the game
 static const char* emu_games(int e){ return (e>=1&&e<=g_ncust)?g_cust[e-1].games : ""; }
-// The nth comma-separated entry of a CSV set (0-based). 1 on success.
-static int csv_nth(const char*csv,int idx,char*out,int osz){
-    int i=0; for(const char*p=csv;*p;){ const char*e=strchr(p,','); size_t n=e?(size_t)(e-p):strlen(p);
-        if(i==idx){ if((int)n>=osz)n=osz-1; memcpy(out,p,n); out[n]=0; return 1; }
-        i++; if(!e) break; p=e+1; }
-    return 0;
-}
-// RetroArch per-console extension override. kind: 0 save, 1 state. Falls back to .srm/.state.
-static void ra_console_ext(const char*slug,int kind,char*out,int osz){
-    copy_field(out,osz, kind?".state":".srm");                 // default
-    if(!slug[0]) return;
-    size_t sl=strlen(slug);
-    for(const char*p=g_ra_exts;*p;){ const char*e=strchr(p,';'); size_t n=e?(size_t)(e-p):strlen(p);
-        if(n>sl+1 && !strncasecmp(p,slug,sl) && p[sl]=='|'){
-            const char*s=p+sl+1; const char*bar=memchr(s,'|',n-sl-1);   // s = saveext, after | = stateext
-            if(bar){ if(kind==0){ size_t L=(size_t)(bar-s); if(L){ if((int)L>=osz)L=osz-1; memcpy(out,s,L); out[L]=0; } }
-                     else { const char*t=bar+1; size_t L=n-(size_t)(t-p); if(L){ if((int)L>=osz)L=osz-1; memcpy(out,t,L); out[L]=0; } } }
-            return; }
-        if(!e) break; p=e+1; }
-}
-static void ra_console_ext_set(const char*slug,int kind,const char*val){
-    char cur_s[16],cur_t[16]; ra_console_ext(slug,0,cur_s,sizeof cur_s); ra_console_ext(slug,1,cur_t,sizeof cur_t);
-    if(kind==0) copy_field(cur_s,sizeof cur_s,val); else copy_field(cur_t,sizeof cur_t,val);
-    // rebuild g_ra_exts without this slug, then append the new entry
-    char out[RA_EXTS_MAX]; int o=0; size_t sl=strlen(slug);
-    for(const char*p=g_ra_exts;*p;){ const char*e=strchr(p,';'); size_t n=e?(size_t)(e-p):strlen(p);
-        int same=(n>sl && !strncasecmp(p,slug,sl) && p[sl]=='|');
-        if(!same && n){ if(o && o<(int)sizeof(out)-1) out[o++]=';';
-            for(size_t i=0;i<n && o<(int)sizeof(out)-1;i++) out[o++]=p[i]; }
-        if(!e) break; p=e+1; }
-    out[o]=0;
-    char entry[64]; snprintf(entry,sizeof entry,"%s|%s|%s",slug,cur_s,cur_t);
-    if(o && o<(int)sizeof(out)-1) out[o++]=';'; for(const char*q=entry;*q && o<(int)sizeof(out)-1;q++) out[o++]=*q; out[o]=0;
-    copy_field(g_ra_exts,sizeof(g_ra_exts),out);
-}
 // Which emulator handles a game, by its platform slug.
 static int emu_for_slug(const char*slug){
     for(int e=1;e<=g_ncust;e++) if(csv_has(g_cust[e-1].consoles,slug)) return e;
@@ -288,23 +235,22 @@ static void url_encode(const char *in, char *out, int outsize){
     out[o]=0;
 }
 
-static void apply_theme(void){ if(g_theme<0||g_theme>=NTHEMES)g_theme=0; g_acc[0]=THEMES[g_theme][0]; g_acc[1]=THEMES[g_theme][1]; g_acc[2]=THEMES[g_theme][2];
-    float L=0.299f*g_acc[0]+0.587f*g_acc[1]+0.114f*g_acc[2];   // perceived brightness of the accent
-    if(L>0.6f){ g_on[0]=0.06f; g_on[1]=0.07f; g_on[2]=0.09f; }  // light accent -> dark text
-    else      { g_on[0]=g_on[1]=g_on[2]=1.0f; }                 // dark accent  -> white text
-}
+static void apply_theme(void);   // with the looks, below
+static int g_autosave=0;         // Settings: send a game's save to RomM after playing it
 static void save_config(void){ FILE*f=fopen(CONFIG_PATH,"w"); if(!f)return;
     fprintf(f,"host=%s\nport=%s\nuser=%s\npass=%s\ndlbase=%s\nraplaylists=%s\nsavesdir=%s\nstatesdir=%s\nranro=%s\n"
-              "raconsoles=%s\nraexts=%s\nseenver=%s\ntheme=%d\nbeta=%d\nncust=%d\n",
+              "raconsoles=%s\nraexts=%s\nseenver=%s\ntheme=%d\nbeta=%d\nncust=%d\n"
+              "look=%d\naccent=%d\ngview=%d\npview=%d\nautosave=%d\n",
             g_host,g_port,g_user,g_pass,g_dl_base,g_ra_dir,g_sav_dir,g_sta_dir,g_ranro,
-            g_ra_consoles,g_ra_exts,g_seenver,g_theme,g_beta,g_ncust);
+            g_ra_consoles,g_ra_exts,g_seenver,g_accent>=0&&g_accent<15?g_accent:g_theme,g_beta,g_ncust,
+            g_look,g_accent,g_view,g_pview,g_autosave);
     for(int i=0;i<g_ncust;i++){ CustEmu*c=&g_cust[i];
         fprintf(f,"cust%d_name=%s\ncust%d_nro=%s\ncust%d_games=%s\ncust%d_sav=%s\ncust%d_sta=%s\n"
                   "cust%d_consoles=%s\ncust%d_saveext=%s\ncust%d_stateext=%s\ncust%d_idmode=%d\ncust%d_menu=%d\n",
             i,c->name, i,c->nro, i,c->games, i,c->sav, i,c->sta, i,c->consoles, i,c->saveext, i,c->stateext, i,c->idmode, i,c->menu); }
     fclose(f); }
 static void load_config(void){
-    FILE*f=fopen(CONFIG_PATH,"r"); if(!f){apply_theme();return;} char line[320];
+    FILE*f=fopen(CONFIG_PATH,"r"); if(!f){apply_theme();return;} static char line[1200]; int seen_theme=0,seen_accent=0;
     CustEmu mps2, mpsp; memset(&mps2,0,sizeof(mps2)); memset(&mpsp,0,sizeof(mpsp));
     int seen_ps2=0, seen_psp=0, newfmt=0;              // old ps2/psp keys migrate into custom emulators
     while(fgets(line,sizeof(line),f)){ char*nl=strpbrk(line,"\r\n"); if(nl)*nl=0; char*eq=strchr(line,'='); if(!eq)continue; *eq=0;
@@ -321,7 +267,12 @@ static void load_config(void){
         else if(!strcmp(k,"raconsoles")){ copy_field(g_ra_consoles,sizeof(g_ra_consoles),v); }
         else if(!strcmp(k,"raexts")){ copy_field(g_ra_exts,sizeof(g_ra_exts),v); }
         else if(!strcmp(k,"seenver")){ copy_field(g_seenver,sizeof(g_seenver),v); }
-        else if(!strcmp(k,"theme"))g_theme=atoi(v);
+        else if(!strcmp(k,"theme")){ g_theme=atoi(v); seen_theme=1; }
+        else if(!strcmp(k,"look"))g_look=atoi(v);
+        else if(!strcmp(k,"accent")){ g_accent=atoi(v); seen_accent=1; }
+        else if(!strcmp(k,"gview"))g_view=atoi(v)?1:0;
+        else if(!strcmp(k,"pview"))g_pview=atoi(v)?1:0;
+        else if(!strcmp(k,"autosave"))g_autosave=atoi(v)?1:0;
         else if(!strcmp(k,"beta"))g_beta=atoi(v)?1:0;
         else if(!strcmp(k,"ncust")){ int n=atoi(v); if(n>g_ncust && n<=MAX_CUST)g_ncust=n; newfmt=1; }
         else if(!strncmp(k,"cust",4) && k[4]>='0' && k[4]<='9'){     // cust<N>_<field>=value
@@ -358,6 +309,7 @@ static void load_config(void){
         else if(!strcmp(k,"pspgames")){ copy_field(mpsp.games,sizeof(mpsp.games),v); seen_psp=1; }
         else if(!strcmp(k,"pspplaylists")){ seen_psp=1; }
     } fclose(f);
+    if(seen_theme&&!seen_accent&&g_theme>0) g_accent=g_theme;   // coming from 1.x: keep a colour they picked (0 was the default)
     if(!newfmt){   // migrate: an existing SW2PS2/PPSSPP setup becomes the first two custom emulators
         if(seen_ps2 && g_ncust<MAX_CUST){ copy_field(mps2.name,sizeof(mps2.name),"SW2PS2"); mps2.idmode=0; g_cust[g_ncust++]=mps2; }   // SW2PS2 names by filename
         if(seen_psp && g_ncust<MAX_CUST){ copy_field(mpsp.name,sizeof(mpsp.name),"PPSSPP"); mpsp.idmode=1; g_cust[g_ncust++]=mpsp; }   // PPSSPP names by disc id
@@ -387,8 +339,8 @@ static int http_open_ex(const char*host,const char*port,const char*path,const ch
     int rb=1<<21; setsockopt(sock,SOL_SOCKET,SO_RCVBUF,&rb,sizeof(rb));
     if(connect_timeout(sock,res->ai_addr,res->ai_addrlen,CONNECT_TIMEOUT_MS)<0){logline("connect: %s",strerror(errno)); close(sock); freeaddrinfo(res); return -1;}
     freeaddrinfo(res);
-    char req[1024]; int rl=snprintf(req,sizeof(req),
-        "GET %s HTTP/1.1\r\nHost: %s:%s\r\nUser-Agent: romM2NX/0.2\r\nAccept: */*\r\n%s%sConnection: close\r\n\r\n",
+    static char req[3000]; int rl=snprintf(req,sizeof(req),
+        "GET %s HTTP/1.1\r\nHost: %s:%s\r\nUser-Agent: romM2NX/" ROMM_VER "\r\nAccept: */*\r\n%s%sConnection: close\r\n\r\n",
         path,host,port, auth?auth:"", extra?extra:"");
     if(send(sock,req,rl,0)<0){logline("send failed"); close(sock); return -1;} return sock;
 }
@@ -405,71 +357,56 @@ static int http_get(const char*host,const char*port,const char*path,const char*a
 static int send_all(int sock,const char*buf,long len){ long off=0;
     while(off<len){ ssize_t s=send(sock,buf+off,(size_t)(len-off),0); if(s<=0) return -1; off+=s; } return 0; }
 
-// multipart/form-data POST of one in-memory file field (e.g. saveFile / stateFile).
-// Returns the HTTP status code (200/201 = success) or -1 on a transport error.
-// Any response body is written to resp for logging.
-static int http_post_file(const char*host,const char*port,const char*path,const char*auth,
-                          const char*field,const char*filename,
-                          const unsigned char*data,long dlen,char*resp,int respsize){
+static void make_auth(char*auth,int size);
+typedef int (*XferCb)(double done,double total);      // return 0 to cancel
+static int http_connect(int recv_sec){
     struct addrinfo hints,*res=NULL; memset(&hints,0,sizeof(hints)); hints.ai_family=AF_INET; hints.ai_socktype=SOCK_STREAM;
-    int gai=getaddrinfo(host,port,&hints,&res); if(gai!=0||!res){logline("post getaddrinfo: %s",gai_strerror(gai)); return -1;}
-    int sock=socket(res->ai_family,res->ai_socktype,res->ai_protocol); if(sock<0){freeaddrinfo(res); return -1;}
-    struct timeval tv={.tv_sec=RECV_TIMEOUT_SEC,.tv_usec=0}; setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
-    if(connect_timeout(sock,res->ai_addr,res->ai_addrlen,CONNECT_TIMEOUT_MS)<0){logline("post connect: %s",strerror(errno)); close(sock); freeaddrinfo(res); return -1;}
-    freeaddrinfo(res);
-    const char*bnd="----romM2NXboundaryZx9Qp7";          // fixed; binary save data won't contain this ASCII run
-    char pre[640];
-    int prelen=snprintf(pre,sizeof(pre),
-        "--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
-        "Content-Type: application/octet-stream\r\n\r\n", bnd,field,filename);
-    char epi[64]; int epilen=snprintf(epi,sizeof(epi),"\r\n--%s--\r\n",bnd);
-    long bodylen=(long)prelen+dlen+(long)epilen;
-    char hdr[1200]; int hlen=snprintf(hdr,sizeof(hdr),
-        "POST %s HTTP/1.1\r\nHost: %s:%s\r\nUser-Agent: romM2NX/0.2\r\nAccept: */*\r\n%s"
-        "Content-Type: multipart/form-data; boundary=%s\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n",
-        path,host,port, auth?auth:"", bnd, bodylen);
-    if(send_all(sock,hdr,hlen)<0 || send_all(sock,pre,prelen)<0 ||
-       send_all(sock,(const char*)data,dlen)<0 || send_all(sock,epi,epilen)<0){
-        logline("post send failed"); close(sock); return -1; }
-    int total=0,n; while(total<respsize-1){ n=recv(sock,resp+total,respsize-1-total,0); if(n>0){total+=n;continue;} break; }
-    resp[total]=0; close(sock);
-    int code=-1; const char*sp=strchr(resp,' '); if(sp) code=atoi(sp+1);   // "HTTP/1.1 <code> ..."
-    logline("POST %s -> %d (%ld-byte body)",path,code,bodylen);
-    return code;
+    int gai=getaddrinfo(g_host,g_port,&hints,&res); if(gai!=0||!res){ logline("getaddrinfo: %s",gai_strerror(gai)); return -1; }
+    int sock=socket(res->ai_family,res->ai_socktype,res->ai_protocol); if(sock<0){ freeaddrinfo(res); return -1; }
+    struct timeval tv={.tv_sec=recv_sec,.tv_usec=0}; setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv)); setsockopt(sock,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+    if(connect_timeout(sock,res->ai_addr,res->ai_addrlen,CONNECT_TIMEOUT_MS)<0){ logline("connect: %s",strerror(errno)); close(sock); sock=-1; }
+    freeaddrinfo(res); return sock;
+}
+static void header_safe(const char*in,char*out,int osz){      // a file name inside a quoted multipart header
+    int o=0; for(;*in&&o<osz-4;in++){ unsigned char c=*in; if(c=='"'){ memcpy(out+o,"%22",3); o+=3; } else if(c>=32) out[o++]=c; } out[o]=0;
+}
+// Streams one file (and optionally a second, the state's picture) as multipart/form-data straight
+// from the SD card, so size isn't limited by memory. Returns the HTTP status, -1 on a connection
+// problem, -2 if cancelled, -3 if the file can't be read. The reply body ends up in g_resp.
+static int http_post_files(const char*path,const char*field,const char*name,const char*file,const char*field2,const char*name2,const char*file2,XferCb cb){
+    static const char*bnd="----romM2NXb7Qx91ZkP4uTn2Wd"; const char*F[2]={field,file2?field2:NULL},*N[2]={name,name2},*P[2]={file,file2}; char pre[2][900]; int pl[2]={0,0}; long sz[2]={0,0},len=0; g_resp[0]=0;
+    for(int i=0;i<2;i++){ if(!F[i]) continue; struct stat st; if(stat(P[i],&st)!=0){ if(i==0) return -3; F[1]=NULL; continue; } sz[i]=(long)st.st_size; char nm[600]; header_safe(N[i],nm,sizeof nm);
+        pl[i]=snprintf(pre[i],sizeof(pre[i]),"%s--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n",i?"\r\n":"",bnd,F[i],nm); len+=pl[i]+sz[i]; }
+    char epi[64]; int el=snprintf(epi,sizeof epi,"\r\n--%s--\r\n",bnd); len+=el;
+    char auth[320]; make_auth(auth,sizeof auth); static char h[3000]; int hl=snprintf(h,sizeof h,"POST %s HTTP/1.1\r\nHost: %s:%s\r\nUser-Agent: romM2NX/" ROMM_VER "\r\nAccept: application/json\r\n%sContent-Type: multipart/form-data; boundary=%s\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n",path,g_host,g_port,auth,bnd,len);
+    int sock=http_connect(60); if(sock<0) return -1; int rc=0; long done=0; static char buf[131072];
+    if(send_all(sock,h,hl)<0) rc=-1;
+    for(int i=0;i<2&&!rc;i++){ if(!F[i]) continue; if(send_all(sock,pre[i],pl[i])<0){ rc=-1; break; } FILE*f=fopen(P[i],"rb"); if(!f){ rc=-3; break; } long left=sz[i];
+        while(left>0&&!rc){ size_t n=fread(buf,1,left<(long)sizeof buf?(size_t)left:sizeof buf,f); if(!n){ rc=-3; break; } if(send_all(sock,buf,(long)n)<0){ rc=-1; break; } left-=(long)n; done+=(long)n; if(cb&&!cb((double)done,(double)(sz[0]+sz[1]))) rc=-2; } fclose(f); }
+    if(!rc&&send_all(sock,epi,el)<0) rc=-1;
+    if(rc==-2||rc==-3){ close(sock); return rc; }
+    int tot=0,n; while(tot<(int)sizeof(g_resp)-1&&(n=(int)recv(sock,g_resp+tot,sizeof(g_resp)-1-tot,0))>0) tot+=n; g_resp[tot]=0; close(sock);    // also after a send error: the server may have said why
+    const char*sp=!strncmp(g_resp,"HTTP/",5)?strchr(g_resp,' '):NULL; int code=sp?atoi(sp+1):-1; logline("POST %s -> %d (%ld bytes)",path,code,len); if(code>=400){ const char*b=strstr(g_resp,"\r\n\r\n"); logline("  %.300s",b?b+4:""); } return code;
+}
+// GETs a path into a file. Understands Content-Length and chunked replies and fails on a short one.
+// Returns the byte count, -1 on failure, -2 if cancelled, or -status for an HTTP error (e.g. -404).
+static long http_get_file(const char*path,const char*out,long expect,XferCb cb){
+    char auth[320]; make_auth(auth,sizeof auth); static char h[3000]; int hl=snprintf(h,sizeof h,"GET %s HTTP/1.1\r\nHost: %s:%s\r\nUser-Agent: romM2NX/" ROMM_VER "\r\nAccept: */*\r\n%sConnection: close\r\n\r\n",path,g_host,g_port,auth);
+    int sock=http_connect(60); if(sock<0) return -1; if(send_all(sock,h,hl)<0){ close(sock); return -1; }
+    static char buf[131072]; int have=0,n; char*body=NULL; while(have<16384&&(n=(int)recv(sock,buf+have,sizeof(buf)-1-have,0))>0){ have+=n; buf[have]=0; if((body=strstr(buf,"\r\n\r\n"))) break; }
+    if(!body){ close(sock); return -1; } *body=0; body+=4; have-=(int)(body-buf); const char*sp=strchr(buf,' '); int code=sp?atoi(sp+1):0; if(code!=200){ logline("GET %s -> %d",path,code); close(sock); return code>2?-code:-1; }
+    const char*cl=ci_find(buf,"\r\ncontent-length:"); long len=cl?strtol(cl+17,NULL,10):-1; const char*te=ci_find(buf,"\r\ntransfer-encoding:"); int chunked=te&&ci_find(te,"chunked")&&ci_find(te,"chunked")<te+60;
+    FILE*f=fopen(out,"wb"); if(!f){ close(sock); return -1; } long got=0,left=0; int st=0,ok=1,end=0; char num[20]; int nn=0; memmove(buf,body,have);     // st: 0 chunk size, 1 data, 2 CRLF after data
+    for(;;){ int i=0; if(!chunked){ if(have){ if(fwrite(buf,1,have,f)!=(size_t)have) ok=0; got+=have; } }
+        else while(i<have&&!end&&ok){ if(st==0){ char c=buf[i++]; if(c=='\n'){ num[nn]=0; left=strtol(num,NULL,16); nn=0; if(left==0) end=1; else st=1; } else if(c!='\r'&&nn<18) num[nn++]=c; }
+            else if(st==1){ long k=have-i<left?have-i:left; if(fwrite(buf+i,1,k,f)!=(size_t)k) ok=0; got+=k; left-=k; i+=(int)k; if(!left) st=2; } else { if(buf[i++]=='\n') st=0; } }
+        if(!ok||end||(len>=0&&got>=len)) break; if(cb&&!cb((double)got,(double)(len>0?len:expect))){ fclose(f); close(sock); remove(out); return -2; }
+        n=(int)recv(sock,buf,sizeof buf,0); if(n<=0) break; have=n; }
+    if(fclose(f)!=0) ok=0; close(sock); if(!ok||(chunked&&!end)||(len>=0&&got!=len)||(expect>0&&got!=expect)){ logline("GET %s: incomplete (%ld of %ld)",path,got,len>=0?len:expect); remove(out); return -1; }
+    return got;
 }
 
-typedef void (*ProgCb)(const char*name,long done,long total);
-static void fat_safe_name(char*s);   // defined below; used by the single-stream downloader too
-
-static long http_download(const char*host,const char*port,const char*path,const char*auth,
-                          const char*save_dir,const char*fallback,const char*dlname,ProgCb cb){
-    int sock=http_open(host,port,path,auth); if(sock<0)return -1;
-    char hdr[8192]; int hlen=0,n; const char*bodystart=NULL; int bodyinhdr=0;
-    while(hlen<(int)sizeof(hdr)-1){ n=recv(sock,hdr+hlen,sizeof(hdr)-1-hlen,0); if(n<=0)break; hlen+=n; hdr[hlen]=0;
-        char*p=strstr(hdr,"\r\n\r\n"); if(p){bodystart=p+4; bodyinhdr=hlen-(int)(bodystart-hdr); break;} }
-    if(!bodystart){logline("no headers"); close(sock); return -1;}
-    char fl[80]; int i=0; while(hdr[i]&&hdr[i]!='\r'&&i<(int)sizeof(fl)-1){fl[i]=hdr[i];i++;} fl[i]=0;
-    logline("DL status: %s",fl);
-    if(!strstr(fl," 200")){close(sock); return -1;}
-    long clen=-1; const char*cl=ci_find(hdr,"content-length:"); if(cl)clen=strtol(cl+strlen("content-length:"),NULL,10);
-    char fname[256]=""; const char*cd=ci_find(hdr,"content-disposition:");
-    if(cd){ const char*fn=ci_find(cd,"filename="); if(fn){ fn+=strlen("filename="); if(*fn=='"')fn++; int j=0;
-        while(*fn&&*fn!='"'&&*fn!=';'&&*fn!='\r'&&*fn!='\n'&&j<(int)sizeof(fname)-1) fname[j++]=*fn++; fname[j]=0; } }
-    if(!fname[0])copy_field(fname,sizeof(fname),fallback); url_decode(fname);
-    fat_safe_name(fname); if(!fname[0])copy_field(fname,sizeof(fname),"download.bin");
-    char full[384]; snprintf(full,sizeof(full),"%s/%s",save_dir,fname);
-    FILE*out=fopen(full,"wb"); if(!out){logline("cannot open %s",full); close(sock); return -1;}
-    logline("saving as %s",fname);
-    long written=0,lastshown=0;
-    if(bodyinhdr>0){fwrite(bodystart,1,bodyinhdr,out); written+=bodyinhdr;}
-    if(cb)cb(dlname,written,clen);
-    static char buf[65536];
-    while((n=recv(sock,buf,sizeof(buf),0))>0){ fwrite(buf,1,n,out); written+=n;
-        if(written-lastshown>1048576){ lastshown=written; if(cb)cb(dlname,written,clen); } }
-    fclose(out); close(sock);
-    if(cb)cb(dlname,written,clen);
-    return written;
-}
+static void fat_safe_name(char*s);   // defined below
 
 static int ask(const char*guide,int password,char*out,int outsize){
     SwkbdConfig kbd; swkbdCreate(&kbd,0); swkbdConfigMakePresetDefault(&kbd); swkbdConfigSetGuideText(&kbd,guide);
@@ -504,16 +441,15 @@ static int parse_append(const char*body){
         cJSON*jcov=cJSON_GetObjectItem(it,"path_cover_small");
         copy_field(g->cover,sizeof(g->cover),cJSON_IsString(jcov)?jcov->valuestring:"");
         char*qm=strchr(g->cover,'?'); if(qm)*qm=0;   // drop ?ts= cache-buster
-        g->tex=0; g->texw=g->texh=0; g->cover_state=0; g->installed=0;
+        g->tint[0]=g->tint[1]=g->tint[2]=0; g->tex=0; g->texw=g->texh=0; g->cover_state=0; g->installed=0;
         // description: RomM usually carries an IGDB "summary" on the rom; if present, grab it now,
         // otherwise leave desc_state=0 so the detail screen lazily fetches the full rom record.
         g->desc[0]=0; g->desc_state=0;
         cJSON*jsum=cJSON_GetObjectItem(it,"summary");
-        if(cJSON_IsString(jsum)&&jsum->valuestring[0]){ copy_field(g->desc,sizeof(g->desc),jsum->valuestring); g->desc_state=1; }
+        if(cJSON_IsString(jsum)&&jsum->valuestring[0]){ fold_ascii(g->desc,sizeof(g->desc),jsum->valuestring); g->desc_state=1; }
         g_ngames++; added++; }
     cJSON_Delete(root); return added;
 }
-static int parse_games(const char*body){ reset_games(); return parse_append(body); }
 // Accent-fold a UTF-8 display name to ASCII (é->e, ñ->n, ...) so it renders in the bitmap
 // font and matches cleanly. Keeps the original if nothing was foldable.
 static void fold_ascii(char*dst,size_t n,const char*src){
@@ -575,17 +511,6 @@ static int test_connection(void){
     snprintf(g_conn_result,sizeof(g_conn_result),"Reached %s:%s, but it didn't answer OK (check port/login)",g_host,g_port);
     return 0;
 }
-static int load_games(void){
-    if(g_host[0]==0){logline("Set server first"); return -1;}
-    if(g_user[0]==0){ if(!ask("RomM username",0,g_user,sizeof(g_user)))return -1; if(!ask("RomM password",1,g_pass,sizeof(g_pass))){g_user[0]=0;return -1;} }
-    char auth[320]; make_auth(auth,sizeof(auth)); logline("Loading games from %s:%s",g_host,g_port);
-    char path[224]; snprintf(path,sizeof(path),"/api/roms?limit=%d&offset=0%s",PAGE_LIMIT,g_searchq);
-    int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0){logline("no reply"); return -1;}
-    if(!status_is_200(g_resp)){ logline("login/perm problem - clearing"); g_user[0]=0; g_pass[0]=0; return -1; }
-    char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
-    int n=parse_games(body); if(n<0){logline("parse failed"); return -1;} save_config(); logline("Parsed %d games",n); return n;
-}
-
 static int load_platforms(void){
     if(g_host[0]==0){logline("Set server first"); return -1;}
     if(g_user[0]==0){ if(!ask("RomM username",0,g_user,sizeof(g_user)))return -1; if(!ask("RomM password",1,g_pass,sizeof(g_pass))){g_user[0]=0;return -1;} }
@@ -666,23 +591,106 @@ static void rebuild_view(void){
     if(g_nview>1) qsort(g_vidx,g_nview,sizeof(int),vcmp);
 }
 
-// ------------------------------------------------------------------ GLES UI
+static void human_size(long b,char*out,int osz);
+// ------------------------------------------------------------------ looks (themes)
+// A "look" is the whole style: backdrop, panels, corners, outlines and how the selected item
+// is shown. The accent colour is separate, so any look can be combined with any accent.
+enum { BG_FLAT, BG_LINES, BG_GRID, BG_DOTS };        // backdrop effect
+enum { SEL_FILL, SEL_GLASS, SEL_BLOCK };             // selected item: accent fill, frosted glass, hard block
+typedef struct {
+    const char*name,*about;
+    float bg0[3],bg1[3];                             // backdrop gradient, top-left to bottom-right
+    float panel[4],bar[4],line[4];                   // cards, top/bottom bars, outlines (rgba)
+    float txt[3],dim[3],acc[3];
+    float rad,lw,shadow;                             // corner radius, outline width, hard shadow offset
+    int fx,sel,cover;                                // cover: 1 = take the colours from the selected cover
+} Look;
+static const Look LOOKS[]={
+    {"RomM","The familiar dark look, tidied up",{0.075f,0.082f,0.102f},{0.055f,0.058f,0.078f},{0.12f,0.13f,0.16f,1},{0.10f,0.108f,0.135f,1},{1,1,1,0.05f},{0.92f,0.93f,0.96f},{0.55f,0.58f,0.66f},{0.47f,0.40f,0.92f},10,1,0,BG_FLAT,SEL_FILL,0},
+    {"Cover Colors","The whole app takes its colors from the selected game",{0.10f,0.10f,0.13f},{0.03f,0.03f,0.05f},{1,1,1,0.08f},{0,0,0,0.30f},{1,1,1,0.10f},{0.97f,0.97f,0.98f},{0.72f,0.73f,0.77f},{0.60f,0.62f,0.70f},14,1,0,BG_FLAT,SEL_FILL,1},
+    {"Acrylic","Frosted panels over deep blue",{0.05f,0.09f,0.22f},{0.16f,0.09f,0.33f},{1,1,1,0.09f},{0.04f,0.06f,0.16f,0.45f},{1,1,1,0.16f},{0.97f,0.98f,1},{0.68f,0.74f,0.88f},{0.45f,0.82f,1},16,1,0,BG_FLAT,SEL_GLASS,0},
+    {"Brutal","Thick outlines, hard shadows, no apologies",{0.98f,0.83f,0.26f},{0.98f,0.83f,0.26f},{1,0.98f,0.92f,1},{1,0.98f,0.92f,1},{0.05f,0.05f,0.05f,1},{0.05f,0.05f,0.05f},{0.30f,0.28f,0.24f},{1,0.38f,0.32f},0,3,5,BG_DOTS,SEL_BLOCK,0},
+    {"Midnight","True black for the screen's best contrast",{0,0,0},{0,0,0},{0.065f,0.065f,0.075f,1},{0,0,0,1},{1,1,1,0.09f},{0.95f,0.95f,0.97f},{0.52f,0.53f,0.58f},{0.36f,0.60f,1},12,1,0,BG_FLAT,SEL_FILL,0},
+    {"Daylight","Light and airy",{0.955f,0.96f,0.975f},{0.90f,0.915f,0.945f},{1,1,1,1},{1,1,1,0.92f},{0.10f,0.13f,0.22f,0.13f},{0.11f,0.13f,0.19f},{0.40f,0.43f,0.52f},{0.27f,0.36f,0.90f},12,1,0,BG_FLAT,SEL_FILL,0},
+    {"Synthwave","Neon over a sunset grid",{0.09f,0.03f,0.20f},{0.33f,0.06f,0.32f},{0.12f,0.04f,0.24f,0.80f},{0.07f,0.02f,0.16f,0.88f},{0.98f,0.30f,0.78f,0.45f},{0.98f,0.94f,1},{0.72f,0.58f,0.85f},{1,0.33f,0.74f},6,1.5f,0,BG_GRID,SEL_FILL,0},
+    {"Terminal","Green phosphor and scanlines",{0.01f,0.05f,0.03f},{0,0.02f,0.012f},{0.02f,0.10f,0.055f,0.85f},{0.01f,0.06f,0.032f,1},{0.25f,0.95f,0.50f,0.30f},{0.56f,1,0.70f},{0.28f,0.66f,0.40f},{0.32f,0.98f,0.54f},2,1,0,BG_LINES,SEL_FILL,0},
+    {"Pocket","Four shades of a certain grey handheld",{0.61f,0.68f,0.27f},{0.55f,0.62f,0.22f},{0.68f,0.75f,0.34f,1},{0.50f,0.57f,0.19f,1},{0.09f,0.20f,0.09f,1},{0.06f,0.16f,0.06f},{0.17f,0.32f,0.13f},{0.10f,0.24f,0.10f},3,2,0,BG_DOTS,SEL_FILL,0},
+};
+#define NLOOKS ((int)(sizeof(LOOKS)/sizeof(LOOKS[0])))
+static struct { float bg0[3],bg1[3],acc[3]; } g_pal;    // what is on screen now (eases, so colours glide)
+static float g_tint[3]; static int g_have_tint=0;       // colour of the focused cover or system icon
+static const Look* look(void){ return &LOOKS[(g_look>=0&&g_look<NLOOKS)?g_look:0]; }
+#define BG_R g_pal.bg1[0]
+#define BG_G g_pal.bg1[1]
+#define BG_B g_pal.bg1[2]
+#define PANEL_R look()->panel[0]
+#define PANEL_G look()->panel[1]
+#define PANEL_B look()->panel[2]
+#define TXT_R look()->txt[0]
+#define TXT_G look()->txt[1]
+#define TXT_B look()->txt[2]
+#define DIM_R look()->dim[0]
+#define DIM_G look()->dim[1]
+#define DIM_B look()->dim[2]
+#define TXT TXT_R,TXT_G,TXT_B,1.0f
+#define DIM DIM_R,DIM_G,DIM_B,1.0f
+#define ACC g_acc[0],g_acc[1],g_acc[2],1.0f
+#define ONC g_on[0],g_on[1],g_on[2],1.0f
+#define GOOD 0.16f,0.70f,0.42f,1.0f
+#define WARN 0.95f,0.62f,0.16f,1.0f
+#define BAD  0.86f,0.24f,0.26f,1.0f
+static float lum(const float*c){ return 0.299f*c[0]+0.587f*c[1]+0.114f*c[2]; }
+static void apply_theme(void){
+    const Look*L=look(); if(g_theme<0||g_theme>=NTHEMES) g_theme=0; if(g_accent>=NTHEMES) g_accent=-1;
+    const float*a=g_accent>=0?THEMES[g_accent]:L->acc;
+    for(int i=0;i<3;i++){ g_pal.bg0[i]=L->bg0[i]; g_pal.bg1[i]=L->bg1[i]; g_pal.acc[i]=g_acc[i]=a[i]; }
+}
+// Moves the palette toward its target every frame and picks a text colour that reads on the accent.
+static void palette_step(void){
+    const Look*L=look(); float t0[3],t1[3],a[3];
+    for(int i=0;i<3;i++){ t0[i]=L->bg0[i]; t1[i]=L->bg1[i]; a[i]=g_accent>=0?THEMES[g_accent][i]:L->acc[i]; }
+    if(L->cover&&g_have_tint){ float m=fmaxf(g_tint[0],fmaxf(g_tint[1],g_tint[2])); if(m<0.05f) m=0.05f;
+        for(int i=0;i<3;i++){ float v=g_tint[i]/m; t0[i]=v*0.34f+0.02f; t1[i]=v*0.09f+0.01f; if(g_accent<0) a[i]=fminf(1,v*0.80f+0.14f); } }
+    for(int i=0;i<3;i++){ g_pal.bg0[i]+=(t0[i]-g_pal.bg0[i])*0.10f; g_pal.bg1[i]+=(t1[i]-g_pal.bg1[i])*0.10f; g_pal.acc[i]+=(a[i]-g_pal.acc[i])*0.14f; g_acc[i]=g_pal.acc[i]; }
+    if(L->sel==SEL_GLASS){ for(int i=0;i<3;i++) g_on[i]=L->txt[i]; }
+    else if(L->sel==SEL_BLOCK) g_on[0]=g_on[1]=g_on[2]=0.05f;
+    else if(lum(g_acc)>0.56f){ g_on[0]=0.05f; g_on[1]=0.06f; g_on[2]=0.08f; } else g_on[0]=g_on[1]=g_on[2]=1.0f;
+}
+static void focus_tint(const float*c){ if(c&&(c[0]+c[1]+c[2])>0.02f){ memcpy(g_tint,c,sizeof g_tint); g_have_tint=1; } }
+
+// ------------------------------------------------------------------ GLES
+// Everything is laid out on a 1280x720 page and drawn at the screen's real 1920x1080.
+#define ATLAS 1024
 typedef struct { GLuint tex; stbtt_bakedchar cd[96]; float px; } Font;
-static Font g_font, g_big, g_small;
+static Font g_font, g_big, g_small, g_mid;
 static EGLDisplay g_dpy; static EGLSurface g_surf; static EGLContext g_ctx;
-static int g_w = 1280, g_h = 720;
+static int g_w = 1280, g_h = 720, g_rw = 1280, g_rh = 720; static float g_sc = 1.0f;
 static GLuint g_prog, g_vao, g_vbo;
-static GLint u_screen, u_color, u_tex, u_mode;
+static GLint u_screen, u_color, u_tex, u_mode, u_box, u_rad, u_line, u_lw, u_c2, u_t, u_px;
 
 static const char *VS =
-    "#version 300 es\nlayout(location=0) in vec2 aPos;layout(location=1) in vec2 aUV;"
-    "uniform vec2 uScreen;out vec2 vUV;void main(){vec2 p=aPos/uScreen*2.0-1.0;p.y=-p.y;"
-    "gl_Position=vec4(p,0.0,1.0);vUV=aUV;}";
+    "#version 300 es\nprecision highp float;layout(location=0) in vec2 aPos;layout(location=1) in vec2 aUV;"
+    "uniform vec2 uScreen;out vec2 vUV;out vec2 vP;void main(){vec2 p=aPos/uScreen*2.0-1.0;p.y=-p.y;"
+    "gl_Position=vec4(p,0.0,1.0);vUV=aUV;vP=aPos;}";
 static const char *FS =
-    "#version 300 es\nprecision mediump float;in vec2 vUV;uniform sampler2D uTex;"
-    "uniform vec4 uColor;uniform int uMode;out vec4 frag;void main(){"
-    "if(uMode==1){float a=texture(uTex,vUV).r;frag=vec4(uColor.rgb,uColor.a*a);}"
-    "else if(uMode==2){frag=texture(uTex,vUV);}else{frag=uColor;}}";
+    "#version 300 es\nprecision highp float;in vec2 vUV;in vec2 vP;uniform sampler2D uTex;uniform vec4 uColor;uniform int uMode;"
+    "uniform vec4 uBox;uniform float uRad;uniform vec4 uLine;uniform float uLw;uniform vec3 uC2;uniform float uT;uniform float uPx;out vec4 frag;"
+    "float sd(vec2 p){vec2 h=uBox.zw*0.5;vec2 q=abs(p-uBox.xy-h)-h+uRad;return min(max(q.x,q.y),0.0)+length(max(q,0.0))-uRad;}"
+    "void main(){"
+    "if(uMode==1){frag=vec4(uColor.rgb,uColor.a*texture(uTex,vUV).r);}"
+    "else if(uMode==2){vec4 c;if(uLw>0.0){c=vec4(0.0);vec2 o=vec2(exp2(uLw))/vec2(textureSize(uTex,0))*0.75;for(int i=-2;i<=2;i++)for(int j=-2;j<=2;j++){float k=(3.0-abs(float(i)))*(3.0-abs(float(j)));c+=k*textureLod(uTex,vUV+o*vec2(float(i),float(j)),uLw);}c/=81.0;}else c=texture(uTex,vUV);frag=vec4(c.rgb,c.a*uColor.a*clamp(0.5-sd(vP)*uPx,0.0,1.0));}"
+    "else if(uMode==3){float d=sd(vP);float m=clamp(0.5-d*uPx,0.0,1.0);vec4 c=uColor;"
+      "if(uLw>0.0){float e=clamp(0.5+(d+uLw)*uPx,0.0,1.0)*uLine.a;float a=e+c.a*(1.0-e);c=vec4(a>0.0?(uLine.rgb*e+c.rgb*c.a*(1.0-e))/a:c.rgb,a);}"
+      "frag=vec4(c.rgb,c.a*m);}"
+    "else if(uMode==4){vec2 n=vP/vec2(1280.0,720.0);vec3 c=mix(uColor.rgb,uC2,clamp(n.x*0.35+n.y*0.75,0.0,1.0));"
+      "if(uRad==1.0){c*=0.90+0.10*sin(vP.y*3.14159);c*=1.0-0.35*dot(n-0.5,n-0.5)*2.0;}"
+      "else if(uRad==2.0){float h=0.62;if(n.y>h){float z=1.0/(n.y-h+0.02);float gx=abs(fract((n.x-0.5)*z*1.6)-0.5);float gy=abs(fract(z*0.55+uT*0.12)-0.5);"
+        "float wx=fwidth((n.x-0.5)*z*1.6);float wy=fwidth(z*0.55);float g=max(1.0-smoothstep(0.0,wx*1.6,0.5-gx),1.0-smoothstep(0.0,wy*1.6,0.5-gy));c+=vec3(0.75,0.12,0.60)*g*smoothstep(h,1.0,n.y)*0.55;}"
+        "else{float d=distance(vP,vec2(640.0,446.0));if(d<150.0&&(fract(vP.y/22.0)>0.28||vP.y<360.0))c=mix(c,mix(vec3(1.0,0.75,0.30),vec3(0.95,0.20,0.55),clamp((vP.y-296.0)/150.0,0.0,1.0)),0.28);}}"
+      "else if(uRad==3.0){vec2 g=fract(vP/22.0)-0.5;c*=1.0-0.09*(1.0-smoothstep(0.07,0.11,length(g)));}"
+      "c+=(fract(sin(dot(floor(vP*1.5),vec2(12.9898,78.233)))*43758.5453)-0.5)/255.0;frag=vec4(c,1.0);}"
+    "else if(uMode==5){float d=sd(vP);frag=vec4(uColor.rgb,uColor.a*pow(clamp(1.0-(d+uLw)/(uLw*2.0),0.0,1.0),2.0));}"
+    "else{frag=uColor;}}";
 
 static GLuint compile(GLenum t, const char*src){ GLuint s=glCreateShader(t); glShaderSource(s,1,&src,NULL); glCompileShader(s);
     GLint ok; glGetShaderiv(s,GL_COMPILE_STATUS,&ok); if(!ok){char l[512]; glGetShaderInfoLog(s,512,NULL,l); logline("shader: %s",l);} return s; }
@@ -692,17 +700,22 @@ static int gl_init(void){
     eglBindAPI(EGL_OPENGL_ES_API);
     EGLint cfga[]={EGL_RENDERABLE_TYPE,EGL_OPENGL_ES3_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_NONE};
     EGLConfig cfg; EGLint ncfg; if(!eglChooseConfig(g_dpy,cfga,&cfg,1,&ncfg)||ncfg==0){logline("eglChooseConfig fail");return -1;}
-    g_surf=eglCreateWindowSurface(g_dpy,cfg,nwindowGetDefault(),NULL); if(g_surf==EGL_NO_SURFACE){logline("surface fail");return -1;}
+    if(R_FAILED(nwindowSetDimensions(nwindowGetDefault(),1920,1080))) logline("1080p not available, staying at 720p");
+    g_surf=eglCreateWindowSurface(g_dpy,cfg,nwindowGetDefault(),NULL);
+    if(g_surf==EGL_NO_SURFACE){ logline("1080p surface failed, trying 720p"); nwindowSetDimensions(nwindowGetDefault(),1280,720); g_surf=eglCreateWindowSurface(g_dpy,cfg,nwindowGetDefault(),NULL); }
+    if(g_surf==EGL_NO_SURFACE){logline("surface fail");return -1;}
     EGLint ctxa[]={EGL_CONTEXT_MAJOR_VERSION,3,EGL_NONE}; g_ctx=eglCreateContext(g_dpy,cfg,EGL_NO_CONTEXT,ctxa);
     if(g_ctx==EGL_NO_CONTEXT){logline("context fail");return -1;}
     eglMakeCurrent(g_dpy,g_surf,g_surf,g_ctx);
-    EGLint w=1280,h=720; eglQuerySurface(g_dpy,g_surf,EGL_WIDTH,&w); eglQuerySurface(g_dpy,g_surf,EGL_HEIGHT,&h); g_w=w; g_h=h;
+    EGLint w=1280,h=720; eglQuerySurface(g_dpy,g_surf,EGL_WIDTH,&w); eglQuerySurface(g_dpy,g_surf,EGL_HEIGHT,&h); if(w<640||h<360){ w=1280; h=720; }
+    g_rw=w; g_rh=h; g_sc=(float)h/720.0f; logline("screen: %dx%d",w,h);
 
     GLuint vs=compile(GL_VERTEX_SHADER,VS), fs=compile(GL_FRAGMENT_SHADER,FS);
     g_prog=glCreateProgram(); glAttachShader(g_prog,vs); glAttachShader(g_prog,fs); glLinkProgram(g_prog);
-    u_screen=glGetUniformLocation(g_prog,"uScreen"); u_color=glGetUniformLocation(g_prog,"uColor");
-    u_tex=glGetUniformLocation(g_prog,"uTex"); u_mode=glGetUniformLocation(g_prog,"uMode");
-
+    GLint ok=0; glGetProgramiv(g_prog,GL_LINK_STATUS,&ok); if(!ok){ char l[512]; glGetProgramInfoLog(g_prog,512,NULL,l); logline("link: %s",l); }
+    #define U(v,n) v=glGetUniformLocation(g_prog,n)
+    U(u_screen,"uScreen"); U(u_color,"uColor"); U(u_tex,"uTex"); U(u_mode,"uMode"); U(u_box,"uBox"); U(u_rad,"uRad"); U(u_line,"uLine"); U(u_lw,"uLw"); U(u_c2,"uC2"); U(u_t,"uT"); U(u_px,"uPx");
+    #undef U
     glGenVertexArrays(1,&g_vao); glBindVertexArray(g_vao);
     glGenBuffers(1,&g_vbo); glBindBuffer(GL_ARRAY_BUFFER,g_vbo);
     glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,4*sizeof(float),(void*)0);
@@ -711,20 +724,21 @@ static int gl_init(void){
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     return 0;
 }
-
-static void bake_font(Font*f,const unsigned char*ttf,float px){
-    f->px=px; int AW=512,AH=512; unsigned char*bmp=malloc(AW*AH);
-    stbtt_BakeFontBitmap(ttf,0,px,bmp,AW,AH,32,96,f->cd);
+static void bake_font(Font*f,const unsigned char*ttf,float px){          // px is the size on the 720p page
+    f->px=px; unsigned char*bmp=malloc(ATLAS*ATLAS); if(!bmp) return;
+    stbtt_BakeFontBitmap(ttf,0,px*g_sc,bmp,ATLAS,ATLAS,32,96,f->cd);
     glGenTextures(1,&f->tex); glBindTexture(GL_TEXTURE_2D,f->tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT,1);
-    glTexImage2D(GL_TEXTURE_2D,0,GL_R8,AW,AH,0,GL_RED,GL_UNSIGNED_BYTE,bmp);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_R8,ATLAS,ATLAS,0,GL_RED,GL_UNSIGNED_BYTE,bmp);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
     free(bmp);
 }
-
+static void clip(float x,float y,float w,float h){ int X=(int)(x*g_sc),Y=(int)(g_rh-(y+h)*g_sc),W=(int)(w*g_sc),H=(int)(h*g_sc); if(X<0){W+=X;X=0;} if(Y<0){H+=Y;Y=0;} if(W<0)W=0; if(H<0)H=0;
+    glEnable(GL_SCISSOR_TEST); glScissor(X,Y,W,H); }
+static void unclip(void){ glDisable(GL_SCISSOR_TEST); }
 static void quad(float x0,float y0,float x1,float y1,float u0,float v0,float u1,float v1){
     float v[]={x0,y0,u0,v0, x1,y0,u1,v0, x1,y1,u1,v1, x0,y0,u0,v0, x1,y1,u1,v1, x0,y1,u0,v1};
     glBufferData(GL_ARRAY_BUFFER,sizeof(v),v,GL_DYNAMIC_DRAW); glDrawArrays(GL_TRIANGLES,0,6);
@@ -732,31 +746,94 @@ static void quad(float x0,float y0,float x1,float y1,float u0,float v0,float u1,
 static void rect(float x,float y,float w,float h,float r,float g,float b,float a){
     glUniform1i(u_mode,0); glUniform4f(u_color,r,g,b,a); quad(x,y,x+w,y+h,0,0,1,1);
 }
+static void set_box(float x,float y,float w,float h,float rad){ float m=fminf(w,h)*0.5f; if(rad>m) rad=m; glUniform4f(u_box,x,y,w,h); glUniform1f(u_rad,rad); }
+// Rounded box with an optional outline (lw 0 = none), antialiased.
+static void rbox(float x,float y,float w,float h,float rad,float r,float g,float b,float a,const float*line,float lw){
+    glUniform1i(u_mode,3); glUniform4f(u_color,r,g,b,a); set_box(x,y,w,h,rad); glUniform1f(u_lw,line?lw:0); if(line) glUniform4f(u_line,line[0],line[1],line[2],line[3]); quad(x-1,y-1,x+w+1,y+h+1,0,0,1,1);
+}
+static void glow(float x,float y,float w,float h,float rad,float size,float r,float g,float b,float a){
+    glUniform1i(u_mode,5); glUniform4f(u_color,r,g,b,a); set_box(x,y,w,h,rad); glUniform1f(u_lw,size); quad(x-size,y-size,x+w+size,y+h+size,0,0,1,1);
+}
+static float text_w(Font*f,const char*s){ float w=0; for(;*s;s++){ unsigned char c=*s; if(c>=32&&c<128)w+=f->cd[c-32].xadvance; } return w/g_sc; }
+static void text_raw(Font*f,float x,float y,const char*s,int n,float r,float g,float b,float a){
+    static float v[256*24]; int k=0; float px=floorf(x*g_sc+0.5f),py=floorf(y*g_sc+0.5f);
+    for(;*s&&n>0&&k<256;s++,n--){ unsigned char c=*s; if(c<32||c>=128) continue; stbtt_aligned_quad q; stbtt_GetBakedQuad(f->cd,ATLAS,ATLAS,c-32,&px,&py,&q,1);
+        float X0=q.x0/g_sc,Y0=q.y0/g_sc,X1=q.x1/g_sc,Y1=q.y1/g_sc; float t[24]={X0,Y0,q.s0,q.t0,X1,Y0,q.s1,q.t0,X1,Y1,q.s1,q.t1,X0,Y0,q.s0,q.t0,X1,Y1,q.s1,q.t1,X0,Y1,q.s0,q.t1}; memcpy(v+k*24,t,sizeof t); k++; }
+    if(!k) return; glUniform1i(u_mode,1); glUniform4f(u_color,r,g,b,a); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,f->tex);
+    glBufferData(GL_ARRAY_BUFFER,k*24*sizeof(float),v,GL_DYNAMIC_DRAW); glDrawArrays(GL_TRIANGLES,0,k*6);
+}
+// maxw 0 = no limit. Text that doesn't fit ends in "...".
 static void text(Font*f,float x,float y,const char*s,float maxw,float r,float g,float b,float a){
-    glUniform1i(u_mode,1); glUniform4f(u_color,r,g,b,a); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,f->tex);
-    float x0=x;
-    for(;*s;s++){ unsigned char c=*s; if(c<32||c>=128)continue; if(maxw>0&&(x-x0)>maxw)break;
-        stbtt_aligned_quad q; stbtt_GetBakedQuad(f->cd,512,512,c-32,&x,&y,&q,1);
-        quad(q.x0,q.y0,q.x1,q.y1,q.s0,q.t0,q.s1,q.t1); }
+    if(maxw<=0||text_w(f,s)<=maxw){ text_raw(f,x,y,s,1000,r,g,b,a); return; }
+    float dots=text_w(f,"..."),w=0; int n=0; for(const char*p=s;*p;p++){ unsigned char c=*p; float cw=(c>=32&&c<128)?f->cd[c-32].xadvance/g_sc:0; if(w+cw+dots>maxw) break; w+=cw; n++; }
+    while(n>0&&s[n-1]==' '){ n--; w-=f->cd[0].xadvance/g_sc; }
+    text_raw(f,x,y,s,n,r,g,b,a); text_raw(f,x+w,y,"...",3,r,g,b,a);
 }
-static void draw_image(float x,float y,float w,float h,GLuint tex){
-    glUniform1i(u_mode,2); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,tex); quad(x,y,x+w,y+h,0,0,1,1);
+static void text_r(Font*f,float xr,float y,const char*s,float r,float g,float b,float a){ text(f,xr-text_w(f,s),y,s,0,r,g,b,a); }
+static float g_blur=0;                       // mip level used while drawing soft backdrops
+static void draw_image_ex(float x,float y,float w,float h,float rad,float a,GLuint tex,float u0,float v0,float u1,float v1){
+    glUniform1i(u_mode,2); glUniform4f(u_color,1,1,1,a); glUniform1f(u_lw,g_blur); set_box(x,y,w,h,rad); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,tex); quad(x,y,x+w,y+h,u0,v0,u1,v1);
 }
-// A solid line of given thickness between two arbitrary points (for the check mark).
+// Fills a box with a picture, cropping whichever side is too long.
+static void draw_fill(float x,float y,float w,float h,float rad,GLuint tex,float iw,float ih){
+    if(iw<1) iw=1; if(ih<1) ih=1; float s=fmaxf(w/iw,h/ih),cu=(1-w/(iw*s))*0.5f,cv=(1-h/(ih*s))*0.5f; draw_image_ex(x,y,w,h,rad,1,tex,cu,cv,1-cu,1-cv);
+}
 static void thick_line(float ax,float ay,float bx,float by,float wdt,float r,float g,float b,float a){
     float dx=bx-ax,dy=by-ay,len=sqrtf(dx*dx+dy*dy); if(len<0.001f) return;
     float nx=-dy/len*wdt*0.5f, ny=dx/len*wdt*0.5f;
-    float v[]={ax+nx,ay+ny,0,0, bx+nx,by+ny,0,0, bx-nx,by-ny,0,0,
-               ax+nx,ay+ny,0,0, bx-nx,by-ny,0,0, ax-nx,ay-ny,0,0};
+    float v[]={ax+nx,ay+ny,0,0, bx+nx,by+ny,0,0, bx-nx,by-ny,0,0, ax+nx,ay+ny,0,0, bx-nx,by-ny,0,0, ax-nx,ay-ny,0,0};
     glUniform1i(u_mode,0); glUniform4f(u_color,r,g,b,a);
     glBufferData(GL_ARRAY_BUFFER,sizeof(v),v,GL_DYNAMIC_DRAW); glDrawArrays(GL_TRIANGLES,0,6);
 }
-// Small green "installed" check badge, top-right of a cover at (cx,cy,cw).
-static void draw_installed_badge(float cx,float cy,float cw){
-    float bs=28, bx=cx+cw-bs-5, by=cy+5;
-    rect(bx,by,bs,bs, 0.16f,0.70f,0.42f,1.0f);                 // green rounded-ish badge
-    thick_line(bx+7,by+15, bx+12,by+21, 3.6f, 1,1,1,1);        // check: short down-stroke
-    thick_line(bx+12,by+21, bx+22,by+8, 3.6f, 1,1,1,1);        // check: long up-stroke
+
+// ------------------------------------------------------------------ building blocks every screen shares
+static void panel(float x,float y,float w,float h){           // a card
+    const Look*L=look(); if(L->shadow>0) rbox(x+L->shadow,y+L->shadow,w,h,L->rad,L->line[0],L->line[1],L->line[2],1,NULL,0);
+    rbox(x,y,w,h,L->rad,L->panel[0],L->panel[1],L->panel[2],L->panel[3],L->line,L->lw);
+}
+static void sel_box(float x,float y,float w,float h){         // the selected item; text on it uses ONC
+    const Look*L=look(); float rad=fminf(L->rad,h*0.5f);
+    if(L->sel==SEL_GLASS){ float ln[4]={1,1,1,0.95f}; glow(x,y,w,h,rad,14,g_acc[0],g_acc[1],g_acc[2],0.35f); rbox(x,y,w,h,rad,1,1,1,0.17f,ln,2); }
+    else if(L->sel==SEL_BLOCK){ rbox(x+3,y+3,w,h,rad,0.05f,0.05f,0.05f,1,NULL,0); rbox(x,y,w,h,rad,g_acc[0],g_acc[1],g_acc[2],1,L->line,L->lw); }
+    else rbox(x,y,w,h,rad,g_acc[0],g_acc[1],g_acc[2],0.95f,NULL,0);
+}
+static void ring(float x,float y,float w,float h,float rad){  // outline around a picture
+    const Look*L=look(); float ln[4]={g_acc[0],g_acc[1],g_acc[2],1};
+    if(L->sel==SEL_GLASS){ ln[0]=ln[1]=ln[2]=1; } else if(L->sel==SEL_BLOCK){ rbox(x-1,y-1,w+10,h+10,rad,0.05f,0.05f,0.05f,1,NULL,0); }
+    if(L->sel!=SEL_BLOCK) glow(x-4,y-4,w+8,h+8,rad+4,18,g_acc[0],g_acc[1],g_acc[2],0.45f);
+    rbox(x-5,y-5,w+10,h+10,rad+5,0,0,0,0,ln,4);
+}
+static void well(float x,float y,float w,float h){ float k=lum(look()->bg0)>0.5f?0.06f:0.30f; rbox(x,y,w,h,fminf(look()->rad,8),0,0,0,k,look()->line,look()->lw>1.6f?look()->lw:0); }   // sunken area
+static void pill(float x,float y,float w,float h,float r,float g,float b,float a){ rbox(x,y,w,h,look()->rad>4?h*0.5f:look()->rad,r,g,b,a,NULL,0); }
+static float chip(float x,float y,const char*s,float r,float g,float b,float a){ float w=text_w(&g_small,s)+22; pill(x,y,w,28,r,g,b,a); float c[3]={r,g,b}; int dark=a>0.6f&&lum(c)>0.56f; if(a<=0.6f) text(&g_small,x+11,y+20,s,0,TXT); else text(&g_small,x+11,y+20,s,0,dark?0.05f:1,dark?0.05f:1,dark?0.05f:1,1); return w; }
+static void check_badge(float cx,float cy,float d){ pill(cx-d*0.5f,cy-d*0.5f,d,d,GOOD); float k=d/28; thick_line(cx-7*k,cy+1*k,cx-2*k,cy+6*k,3.2f*k,1,1,1,1); thick_line(cx-2.6f*k,cy+6*k,cx+7.5f*k,cy-6*k,3.2f*k,1,1,1,1); }
+static void bar_progress(float x,float y,float w,float h,double frac){ if(frac<0)frac=0; if(frac>1)frac=1; well(x,y,w,h); if(frac>0.002) rbox(x,y,(float)fmax(w*frac,h),h,look()->rad>4?h*0.5f:0,ACC,NULL,0); }
+
+// ---- platform icons (RomM's own, from assets/icons.pak) ----
+#define MAX_ICONS 96
+typedef struct { char slug[40]; GLuint tex; int w,h,dark; float tint[3]; } Icon;
+static Icon g_icons[MAX_ICONS]; static int g_nicons=0;
+// The most prominent vivid colour of a picture; greys only win when there's nothing else.
+static void image_tint(const unsigned char*px,int w,int h,float*out){
+    float bin[13][4]; memset(bin,0,sizeof bin); int st=(w*h)/4000+1;
+    for(int i=0;i<w*h;i+=st){ const unsigned char*p=px+i*4; if(p[3]<128) continue; float r=p[0]/255.0f,g=p[1]/255.0f,b=p[2]/255.0f,mx=fmaxf(r,fmaxf(g,b)),mn=fminf(r,fminf(g,b)),d=mx-mn; int k=12; float wt=0.02f*(0.3f+mx);
+        if(d>0.12f&&mx>0.18f){ float hh=mx==r?(g-b)/d:mx==g?2+(b-r)/d:4+(r-g)/d; if(hh<0) hh+=6; k=(int)(hh*2)%12; wt=d*mx; } bin[k][0]+=r*wt; bin[k][1]+=g*wt; bin[k][2]+=b*wt; bin[k][3]+=wt; }
+    int best=0; for(int i=1;i<13;i++) if(bin[i][3]>bin[best][3]) best=i; float t=bin[best][3]; for(int i=0;i<3;i++) out[i]=t>0?bin[best][i]/t:0;
+}
+static GLuint make_tex(const unsigned char*px,int w,int h,int mip){
+    GLuint t; glGenTextures(1,&t); glBindTexture(GL_TEXTURE_2D,t); glPixelStorei(GL_UNPACK_ALIGNMENT,4); glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,px); if(mip) glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,mip?GL_LINEAR_MIPMAP_LINEAR:GL_LINEAR); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE); return t;
+}
+static Icon* get_icon(const char*slug){
+    for(int i=0;i<g_nicons;i++) if(!strcasecmp(g_icons[i].slug,slug)) return &g_icons[i];
+    if(g_nicons>=MAX_ICONS) return g_nicons?&g_icons[0]:NULL;
+    int n=0; const unsigned char*d=icon_png(slug,&n); if(!d) d=icon_png("default",&n); if(!d) return NULL;
+    int w,h,ch; unsigned char*px=stbi_load_from_memory(d,n,&w,&h,&ch,4); if(!px) return NULL;
+    Icon*c=&g_icons[g_nicons++]; copy_field(c->slug,sizeof(c->slug),slug); c->w=w; c->h=h; image_tint(px,w,h,c->tint); double L=0,A=1; for(int i=0;i<w*h;i++){ const unsigned char*p=px+i*4; double a=p[3]/255.0; A+=a; L+=a*(0.3*p[0]+0.59*p[1]+0.11*p[2])/255; } c->dark=L/A<0.27; c->tex=make_tex(px,w,h,1); stbi_image_free(px); return c;
+}
+static void draw_icon(const char*slug,float x,float y,float box,float a){   // fitted and centred in a square
+    Icon*c=get_icon(slug); if(!c) return; float s=fminf(box/c->w,box/c->h),w=c->w*s,h=c->h*s; if(c->dark&&lum(g_pal.bg0)<0.35f) glow(x+(box-w)*0.5f+w*0.12f,y+(box-h)*0.5f+h*0.12f,w*0.76f,h*0.76f,fminf(w,h)*0.35f,box*0.30f,1,1,1,0.42f*a);     // dark controllers get a soft light behind them on dark looks
+    draw_image_ex(x+(box-w)*0.5f,y+(box-h)*0.5f,w,h,0,a,c->tex,0,0,1,1);
 }
 
 // Fetch + decode a single game's cover into a GL texture. Blocking; call one per frame.
@@ -779,246 +856,206 @@ static void load_cover(Game*g){
         char cdir[320]; snprintf(cdir,sizeof(cdir),"%s/covers",BASE_DIR); mkdir(cdir,0777);   // write cache
         FILE*cf=fopen(cache,"wb"); if(cf){ fwrite(body,1,blen,cf); fclose(cf); }
     }
-    glGenTextures(1,&g->tex); glBindTexture(GL_TEXTURE_2D,g->tex);
-    glPixelStorei(GL_UNPACK_ALIGNMENT,4);
-    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,px);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-    stbi_image_free(px);
+    image_tint(px,w,h,g->tint); g->tex=make_tex(px,w,h,1); stbi_image_free(px);
     g->texw=w; g->texh=h; g->cover_state=1; g_texcount++;
 }
 
+static int g_hold=0;                         // a dialog is drawing the screen beneath it: don't present yet
 static void frame_begin(void){
-    glViewport(0,0,g_w,g_h); glClearColor(BG_R,BG_G,BG_B,1.0f); glClear(GL_COLOR_BUFFER_BIT);
-    glUseProgram(g_prog); glUniform2f(u_screen,(float)g_w,(float)g_h); glUniform1i(u_tex,0); glBindVertexArray(g_vao);
+    palette_step(); unclip();
+    glViewport(0,0,g_rw,g_rh); glClearColor(BG_R,BG_G,BG_B,1.0f); glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(g_prog); glUniform2f(u_screen,(float)g_w,(float)g_h); glUniform1i(u_tex,0); glUniform1f(u_px,g_sc); glUniform1f(u_t,(float)fmod(now_sec(),1000.0)); glBindVertexArray(g_vao); glBindBuffer(GL_ARRAY_BUFFER,g_vbo);
+    glUniform1i(u_mode,4); glUniform4f(u_color,g_pal.bg0[0],g_pal.bg0[1],g_pal.bg0[2],1); glUniform3f(u_c2,g_pal.bg1[0],g_pal.bg1[1],g_pal.bg1[2]); glUniform1f(u_rad,(float)look()->fx); quad(0,0,g_w,g_h,0,0,1,1);
 }
-static void frame_end(void){ eglSwapBuffers(g_dpy,g_surf); }
+static void frame_end(void){ unclip(); if(!g_hold) eglSwapBuffers(g_dpy,g_surf); }
 
-static float text_w(Font*f,const char*s){ float w=0; for(;*s;s++){ unsigned char c=*s; if(c>=32&&c<128)w+=f->cd[c-32].xadvance; } return w; }
-// Draw s horizontally centered on cx. Picks g_small automatically if it would
-// otherwise overflow boxw, so button captions always fit their button.
+// Draw s horizontally centered on cx, dropping to the smaller font if it wouldn't fit.
 static void text_fit_center(Font*f,Font*fallback,float cx,float baseline,float boxw,const char*s,float r,float g,float b,float a){
     Font*use=f; if(text_w(use,s)>boxw && fallback) use=fallback;
     float w=text_w(use,s); if(w>boxw)w=boxw;
     text(use,cx-w*0.5f,baseline,s,boxw,r,g,b,a);
 }
-
-// Horizontal marquee. If s fits in boxw, draw it normally. Otherwise scroll it
-// left on a seamless loop, clipped to the cell with the GL scissor so it only
-// moves while this cell is the hovered (selected) one.
+// Horizontal marquee: text that doesn't fit scrolls in a seamless loop, clipped to its cell.
 static void text_scroll(Font*f,float x,float baseline,float boxw,float ytop,float boxh,
                         const char*s,float r,float g,float b,float a,double t){
     float tw=text_w(f,s);
-    if(tw<=boxw){ text(f,x,baseline,s,boxw,r,g,b,a); return; }
-    float gap=48.0f, period=tw+gap, speed=55.0f;              // scroll speed in px/sec
-    float off=(float)fmod(t*speed,(double)period);
-    int sx=(int)x, sy=(int)(g_h-(ytop+boxh)), sw=(int)boxw, sh=(int)boxh;   // scissor: origin bottom-left
-    if(sx<0){sw+=sx;sx=0;} if(sy<0){sh+=sy;sy=0;} if(sw<0)sw=0; if(sh<0)sh=0;
-    glEnable(GL_SCISSOR_TEST); glScissor(sx,sy,sw,sh);
-    text(f,x-off,baseline,s,0,r,g,b,a);                      // maxw 0 -> let the scissor clip
-    text(f,x-off+period,baseline,s,0,r,g,b,a);                // second copy wraps the gap seamlessly
-    glDisable(GL_SCISSOR_TEST);
+    if(tw<=boxw){ text(f,x,baseline,s,0,r,g,b,a); return; }
+    float gap=48.0f, period=tw+gap, speed=55.0f, off=(float)fmod(t*speed,(double)period);
+    clip(x,ytop,boxw,boxh); text(f,x-off,baseline,s,0,r,g,b,a); text(f,x-off+period,baseline,s,0,r,g,b,a); unclip();
 }
-
 // Transient banner near the bottom of the screen. Auto-expires via g_toast_until.
 static void draw_toast(void){
     if(g_toast[0]==0 || now_sec()>=g_toast_until) return;
-    float tw=text_w(&g_font,g_toast), pad=26, bh=48;
-    float bw=tw+2*pad; if(bw>g_w-40)bw=g_w-40;
-    float bx=(g_w-bw)*0.5f, by=g_h-48-bh-16;
-    rect(bx,by,bw,bh,g_acc[0],g_acc[1],g_acc[2],0.96f);
-    rect(bx,by,bw,3,g_on[0],g_on[1],g_on[2],0.5f);
-    text(&g_font,bx+pad,by+bh*0.5f+g_font.px*0.34f,g_toast,bw-2*pad,g_on[0],g_on[1],g_on[2],1.0f);
+    float tw=text_w(&g_mid,g_toast), pad=24, bh=48, bw=tw+2*pad; if(bw>g_w-40)bw=g_w-40;
+    float bx=(g_w-bw)*0.5f, by=g_h-48-bh-14; const Look*L=look(); float bg[3]={0.08f,0.09f,0.12f}; if(L->sel==SEL_BLOCK) bg[0]=bg[1]=bg[2]=0.05f; float ln[4]={g_acc[0],g_acc[1],g_acc[2],1};
+    rbox(bx,by,bw,bh,L->rad>4?bh*0.5f:L->rad,bg[0],bg[1],bg[2],0.96f,ln,2);
+    text(&g_mid,bx+pad,by+bh*0.5f+g_mid.px*0.34f,g_toast,bw-2*pad,1,1,1,1);
 }
-
+// A controller button drawn as a small key. Returns its width.
+static float key_glyph(float x,float cy,const char*b){
+    float w=text_w(&g_small,b)+12; if(w<24) w=24; int dark=lum(look()->bg0)>0.5f; float ln[4]={DIM_R,DIM_G,DIM_B,0.9f};
+    rbox(x,cy-12,w,24,look()->rad>4?12:look()->rad,dark?0:1,dark?0:1,dark?0:1,0.07f,ln,1.3f); text(&g_small,x+(w-text_w(&g_small,b))*0.5f,cy+6.5f,b,0,TXT); return w;
+}
+static float g_hintx;                        // where the last footer's hints ended
+// Hints are "A Open|B Back|L/R Tabs": the button, a space, then what it does.
+static void draw_hints(const char*h,float x,float maxx){
+    float cy=g_h-24; while(*h){ const char*e=strchr(h,'|'); int n=e?(int)(e-h):(int)strlen(h); char it[96]; if(n>95)n=95; memcpy(it,h,n); it[n]=0; char*s=strchr(it,' '); if(s) *s++=0; else s=it+strlen(it);
+        float w=fmaxf(24,text_w(&g_small,it)+12)+8+text_w(&g_small,s); if(x+w>maxx) break; x+=key_glyph(x,cy,it)+8; text(&g_small,x,cy+6.5f,s,0,DIM); x+=text_w(&g_small,s)+22; if(!e) break; h=e+1; } g_hintx=x;
+}
+static void bar_box(float y,float h){ const Look*L=look(); rect(0,y,g_w,h,L->bar[0],L->bar[1],L->bar[2],L->bar[3]); float t=L->lw; rect(0,y>1?y:y+h-t,g_w,t,L->line[0],L->line[1],L->line[2],L->line[3]); }
 static const char* TABS[3]={"Library","Downloads","Settings"};
+static char g_topicon[48]="";                // slug shown beside the title, set by the screens that have one
+static float tab_x(int i,float*w){ float tw[3],tot=0; for(int k=0;k<3;k++){ tw[k]=text_w(&g_mid,TABS[k])+32; tot+=tw[k]+6; } float x=g_w-tot-52; for(int k=0;k<i;k++) x+=tw[k]+6; *w=tw[i]; return x; }
 static void topbar(const char*subtitle){
-    rect(0,0,g_w,74,PANEL_R,PANEL_G,PANEL_B,1.0f);
-    text(&g_big,36,52,"romM2NX",0,g_acc[0],g_acc[1],g_acc[2],1.0f);
-    float subx=36+text_w(&g_big,"romM2NX")+28;   // start the subtitle just past the title, whatever its width
-    // tabs, right-aligned
-    float tw[3], total=0;
-    for(int i=0;i<3;i++){ tw[i]=text_w(&g_font,TABS[i])+28; total+=tw[i]+8; }
-    float tx=g_w-total-16;
-    float tabs_left=tx;
-    for(int i=0;i<3;i++){
-        if(i==g_tab){ rect(tx,18,tw[i],40,g_acc[0],g_acc[1],g_acc[2],0.9f); text(&g_font,tx+14,46,TABS[i],0,g_on[0],g_on[1],g_on[2],1.0f); }
-        else text(&g_font,tx+14,46,TABS[i],0,DIM_R,DIM_G,DIM_B,1.0f);
-        tx+=tw[i]+8;
-    }
-    // section info on the left, next to the title
-    if(subtitle&&subtitle[0]){ float maxw=tabs_left-subx-20; if(maxw<120)maxw=120; text(&g_font,subx,48,subtitle,maxw,DIM_R,DIM_G,DIM_B,1.0f); }
+    bar_box(0,74); float x=36,w;
+    if(g_topicon[0]){ draw_icon(g_topicon,x,13,48,1); x+=60; }
+    else { text(&g_big,x,51,"rom",0,TXT); x+=text_w(&g_big,"rom"); text(&g_big,x,51,"M2",0,ACC); x+=text_w(&g_big,"M2"); text(&g_big,x,51,"NX",0,TXT); x+=text_w(&g_big,"NX")+26; }
+    float left=tab_x(0,&w); key_glyph(left-34,37,"L");
+    for(int i=0;i<3;i++){ float tx=tab_x(i,&w); if(i==g_tab){ sel_box(tx,18,w,38); text(&g_mid,tx+16,44.5f,TABS[i],0,ONC); } else text(&g_mid,tx+16,44.5f,TABS[i],0,DIM);
+        if(i==1&&(g_dl.active||g_qcount>0)&&g_tab!=1) pill(tx+w-12,20,9,9,ACC);           // something is downloading
+        if(i==2){ key_glyph(tx+w+10,37,"R"); } }
+    if(subtitle&&subtitle[0]) text(&g_font,x,46,subtitle,left-x-60,TXT);
+    g_topicon[0]=0;
 }
-static void footer(const char*hints){
-    rect(0,g_h-48,g_w,48,PANEL_R,PANEL_G,PANEL_B,1.0f);
-    text(&g_font,40,g_h-18,hints,g_w-80,DIM_R,DIM_G,DIM_B,1.0f);
-}
+static void footer(const char*hints){ bar_box(g_h-48,48); draw_hints(hints,36,g_w-36); }
 // SD free-space string, cached and refreshed at most every few seconds (statvfs isn't free).
 static void sd_free(char*out,int osz);        // defined later
 static char g_sdfree_str[64]="";
 static double g_sdfree_next=0;
 static void sdfree_refresh(void){ if(now_sec()>=g_sdfree_next){ sd_free(g_sdfree_str,sizeof(g_sdfree_str)); g_sdfree_next=now_sec()+5.0; } }
-// Footer that also shows SD free space, right-aligned in the accent colour (as on the
-// Missing downloads screen). Hints keep the left, with room reserved so the two never overlap.
+// Footer that also shows SD free space on the right, with room reserved so the two never overlap.
 static void footer_sd(const char*hints){
-    rect(0,g_h-48,g_w,48,PANEL_R,PANEL_G,PANEL_B,1.0f);
-    sdfree_refresh();
-    float fw = g_sdfree_str[0] ? text_w(&g_font,g_sdfree_str) : 0;
-    if(g_sdfree_str[0]) text(&g_font,g_w-40-fw,g_h-18,g_sdfree_str,0,g_acc[0],g_acc[1],g_acc[2],1.0f);
-    float hw = g_w-80 - (fw>0 ? fw+24 : 0); if(hw<120) hw=120;
-    text(&g_font,40,g_h-18,hints,hw,DIM_R,DIM_G,DIM_B,1.0f);
+    bar_box(g_h-48,48); sdfree_refresh(); float fw=g_sdfree_str[0]?text_w(&g_small,g_sdfree_str):0;
+    if(fw>0) text(&g_small,g_w-36-fw,g_h-17.5f,g_sdfree_str,0,ACC); draw_hints(hints,36,g_w-36-(fw>0?fw+20:0));
+}
+// Footer for the library: a running download takes the right-hand side.
+static void footer_lib(const char*hints){
+    if(!g_dl.active){ footer_sd(hints); return; } bar_box(g_h-48,48); int pct=g_dl.total>0?(int)(100.0*(double)g_dl.done/g_dl.total):0; char s[96]; snprintf(s,sizeof s,g_qcount?"%d%%  (+%d queued)":"%d%%",pct,g_qcount);
+    float w=text_w(&g_small,s)+170; text_r(&g_small,g_w-36,g_h-17.5f,s,ACC); bar_progress(g_w-36-w,g_h-29,150,10,pct/100.0); draw_hints(hints,36,g_w-w-60);
+}
+static void wrap_text(Font*f,const char*d,float maxw,char lines[][200],int max,int*nl){       // greedy word wrap
+    char cur[200]=""; *nl=0;
+    for(const char*p=d;*p&&*nl<max;){ while(*p==' ')p++; if(*p=='\r'){p++;continue;} if(*p=='\n'){ copy_field(lines[(*nl)++],200,cur); cur[0]=0; p++; continue; }
+        const char*we=p; while(*we&&*we!=' '&&*we!='\n')we++; int wl=(int)(we-p); if(wl<=0) break; if(wl>150)wl=150; char t[400]; snprintf(t,sizeof t,"%s%s%.*s",cur,cur[0]?" ":"",wl,p);
+        if(!cur[0]||(text_w(f,t)<=maxw&&strlen(t)<199)) copy_field(cur,sizeof cur,t); else { copy_field(lines[(*nl)++],200,cur); snprintf(cur,sizeof cur,"%.*s",wl,p); } p=we; }
+    if(cur[0]&&*nl<max) copy_field(lines[(*nl)++],200,cur);
 }
 
-
-static int visible_rows(void){ return (int)((g_h-74-48-10) / 46); }
-
-// Shared header/footer for both library views, showing count + sort/filter/search state.
+// ------------------------------------------------------------------ library
 static void lib_subtitle(char*buf,int n){
-    int o=snprintf(buf,n,"%s   %d/%d   %s",g_cur_platform,g_nview,g_total,SORT_NAMES[g_sort]);
-    if(g_filter && o<n-2) o+=snprintf(buf+o,n-o,"   %s",FILTER_NAMES[g_filter]);
-    if(g_search[0] && o<n-2) snprintf(buf+o,n-o,"   \"%s\"",g_search);
+    int o=snprintf(buf,n,"%s",g_cur_platform);
+    if(g_search[0]&&o<n) o+=snprintf(buf+o,n-o,"   \"%s\"",g_search);
+    if(o<n) o+=snprintf(buf+o,n-o,"   %d",g_nview); if(g_nview!=g_total&&o<n) o+=snprintf(buf+o,n-o," of %d",g_total);
+    if(g_filter&&o<n) o+=snprintf(buf+o,n-o,"   %s",FILTER_NAMES[g_filter]); if(g_sort&&o<n) snprintf(buf+o,n-o,"   %s",SORT_NAMES[g_sort]);
 }
-static const char* lib_hints(void){ return "A open   RS launch   X search   ZL filter   ZR sort   Y view   B systems"; }
-// Centered message used when a search/filter leaves nothing to show.
+static const char* lib_hints(void){ return g_cur_pid==-1?"A Open|RS Play|Y View|ZR Sort":"A Open|RS Play|X Search|Y View|ZL Filter|ZR Sort|B Systems"; }
 static void draw_empty_library(void){
     const char*m = g_search[0] ? "No games match your search." : (g_filter==1?"No installed games here yet.":(g_filter==2?"Everything here is already installed.":"No games."));
-    text(&g_font, g_w*0.5f-text_w(&g_font,m)*0.5f, g_h*0.45f, m, g_w-80, DIM_R,DIM_G,DIM_B,1.0f);
-    const char*m2 = "X search   ZL filter   ZR sort";
-    text(&g_small, g_w*0.5f-text_w(&g_small,m2)*0.5f, g_h*0.45f+34, m2, g_w-80, DIM_R,DIM_G,DIM_B,1.0f);
+    draw_icon("default",g_w*0.5f-60,g_h*0.45f-150,120,0.5f);
+    text(&g_font, g_w*0.5f-text_w(&g_font,m)*0.5f, g_h*0.45f+10, m, 0, DIM);
+    const char*m2 = g_filter?"Press ZL to change the filter":"Press X to search again";
+    if(g_filter||g_search[0]) text(&g_small, g_w*0.5f-text_w(&g_small,m2)*0.5f, g_h*0.45f+44, m2, 0, DIM);
 }
-
+static void set_top_icon(void){ if(g_cur_pid>0) for(int i=0;i<g_nplat;i++) if(g_platforms[i].id==g_cur_pid){ copy_field(g_topicon,sizeof g_topicon,g_platforms[i].slug); return; } }
+static void draw_cover(Game*g,float x,float y,float w,float h,float rad){
+    if(g->cover_state==1&&g->tex){ float ar=(float)g->texw/(g->texh?g->texh:1),br=w/h; if(ar>br*0.80f&&ar<br*1.25f) draw_fill(x,y,w,h,rad,g->tex,g->texw,g->texh);     // close to the box's shape: fill it
+        else { g_blur=w>150?4:3; draw_fill(x,y,w,h,rad,g->tex,g->texw,g->texh); g_blur=0; rbox(x,y,w,h,rad,0,0,0,0.38f,NULL,0); float s=fminf(w/g->texw,h/g->texh),dw=g->texw*s,dh=g->texh*s; draw_image_ex(x+(w-dw)*0.5f,y+(h-dh)*0.5f,dw,dh,fminf(rad,6),1,g->tex,0,0,1,1); } return; }
+    const Look*L=look(); rbox(x,y,w,h,rad,L->panel[0],L->panel[1],L->panel[2],fmaxf(L->panel[3],0.10f),L->line,L->lw); float ib=fminf(w*0.62f,h*0.5f); draw_icon(g->slug,x+(w-ib)*0.5f,y+h*0.16f,ib,0.85f);
+    if(w>90){ char ln[3][200]; int n; wrap_text(&g_small,g->name,w-20,ln,3,&n); for(int i=0;i<n;i++) text(&g_small,x+(w-fminf(text_w(&g_small,ln[i]),w-16))*0.5f,y+h*0.70f+i*22,ln[i],w-16,DIM); }
+}
 static void draw_list(int sel){
-    int cols=GRID_COLS; float marginx=40, top=92;
-    float availw=g_w-2*marginx; float cellw=availw/cols;
-    float coverw=cellw-20; float coverh=coverw*1.35f; float cellh=coverh+42;
+    int cols=GRID_COLS; float marginx=40, top=96;
+    float availw=g_w-2*marginx, cellw=availw/cols, coverw=cellw-24, coverh=coverw*1.35f, cellh=coverh+44;
     int visrows=(int)((g_h-48-top)/cellh); if(visrows<1)visrows=1;
-    int selrow=sel/cols; int scrollrow=g_grid_scroll;
+    int selrow=sel/cols, scrollrow=g_grid_scroll;
     if(selrow<scrollrow)scrollrow=selrow; if(selrow>=scrollrow+visrows)scrollrow=selrow-visrows+1; if(scrollrow<0)scrollrow=0;
     g_grid_scroll=scrollrow;
-    float target=scrollrow*cellh;                               // ease the pixel offset toward the target row
-    g_grid_px += (target-g_grid_px)*0.30f; if(fabsf(target-g_grid_px)<0.5f) g_grid_px=target;
-    char sub[128]; lib_subtitle(sub,sizeof(sub));
-    frame_begin(); topbar(sub);
-    if(g_nview==0){ draw_empty_library(); footer_sd(lib_hints()); draw_toast(); frame_end(); return; }
-    float viewbot=g_h-48; int scy=(int)(g_h-viewbot), sch=(int)(viewbot-top); if(sch<0)sch=0;
-    for(int v=0;v<g_nview;v++){ int r=v/cols,c=v%cols;
-        float cx=marginx+c*cellw+10; float cy=top+r*cellh-g_grid_px; Game*g=&g_games[g_vidx[v]];
-        if(cy+cellh<top-cellh || cy>viewbot) continue;          // cull rows fully outside the view
-        glEnable(GL_SCISSOR_TEST); glScissor(0,scy,g_w,sch);    // (re)assert each item: text_scroll disables it
-        if(g->cover_state==1&&g->tex){
-            rect(cx,cy,coverw,coverh, 0.05f,0.05f,0.07f,1.0f);              // letterbox backdrop
-            float iw=(float)g->texw, ih=(float)g->texh; if(iw<1)iw=1; if(ih<1)ih=1;
-            float s=fminf(coverw/iw,coverh/ih); float dw=iw*s, dh=ih*s;     // fit, preserve aspect
-            draw_image(cx+(coverw-dw)*0.5f, cy+(coverh-dh)*0.5f, dw, dh, g->tex);
-        } else { rect(cx,cy,coverw,coverh,PANEL_R,PANEL_G,PANEL_B,1.0f);
-               text(&g_font,cx+8,cy+coverh*0.5f,g->name,coverw-16,DIM_R,DIM_G,DIM_B,1.0f); }
-        if(v==sel){ float t=4;
-            rect(cx-t,cy-t,coverw+2*t,t,g_acc[0],g_acc[1],g_acc[2],1);
-            rect(cx-t,cy+coverh,coverw+2*t,t,g_acc[0],g_acc[1],g_acc[2],1);
-            rect(cx-t,cy-t,t,coverh+2*t,g_acc[0],g_acc[1],g_acc[2],1);
-            rect(cx+coverw,cy-t,t,coverh+2*t,g_acc[0],g_acc[1],g_acc[2],1); }
-        if(g->installed) draw_installed_badge(cx,cy,coverw);    // green check for downloaded games
-        float tb=cy+coverh+22;
-        if(v==sel) text_scroll(&g_font,cx,tb,coverw, cy+coverh+2,30, g->name, 1.0f,1.0f,1.0f,1.0f, now_sec());
-        else       text(&g_font,cx,tb,g->name,coverw,TXT_R,TXT_G,TXT_B,1.0f);
+    float target=scrollrow*cellh; g_grid_px += (target-g_grid_px)*0.30f; if(fabsf(target-g_grid_px)<0.5f) g_grid_px=target;   // ease toward the target row
+    if(sel>=0&&sel<g_nview) focus_tint(g_games[g_vidx[sel]].tint);
+    char sub[160]; lib_subtitle(sub,sizeof(sub));
+    frame_begin();
+    if(g_nview==0){ draw_empty_library(); set_top_icon(); topbar(sub); footer_lib(lib_hints()); draw_toast(); frame_end(); return; }
+    float viewbot=g_h-48, rad=fminf(look()->rad,10);
+    for(int pass=0;pass<2;pass++) for(int v=0;v<g_nview;v++){ if((v==sel)!=pass) continue;      // the selected cover goes on top
+        int r=v/cols,c=v%cols; float cx=marginx+c*cellw+12, cy=top+r*cellh-g_grid_px; Game*g=&g_games[g_vidx[v]];
+        if(cy+cellh<74 || cy>viewbot) continue;
+        clip(0,74,g_w,viewbot-74);
+        float w=coverw,h=coverh,x=cx,y=cy; if(v==sel){ w*=1.045f; h*=1.045f; x-=(w-coverw)*0.5f; y-=(h-coverh)*0.5f; ring(x,y,w,h,rad); }
+        else if(look()->shadow>0) rbox(x+4,y+4,w,h,rad,0.05f,0.05f,0.05f,1,NULL,0);
+        draw_cover(g,x,y,w,h,rad); if(look()->lw>1.6f) rbox(x,y,w,h,rad,0,0,0,0,look()->line,look()->lw);
+        if(g->installed) check_badge(x+w-20,y+20,28);
+        float tb=cy+coverh+27;
+        if(v==sel) text_scroll(&g_small,cx,tb,coverw,cy+coverh+8,28,g->name,TXT,now_sec()); else text(&g_small,cx,tb,g->name,coverw,DIM);
     }
-    glDisable(GL_SCISSOR_TEST);
-    if(g_dl.active){ char fs[200]; int pct=g_dl.total>0?(int)(100.0*(double)g_dl.done/g_dl.total):0;
-        if(g_qcount>0) snprintf(fs,sizeof(fs),"Downloading %s  %d%%   (+%d queued)",g_dl.name,pct,g_qcount);
-        else snprintf(fs,sizeof(fs),"Downloading %s  %d%%   (Downloads tab)",g_dl.name,pct);
-        footer(fs); }
-    else footer_sd(lib_hints());
-    draw_toast();
-    frame_end();
+    unclip(); set_top_icon(); topbar(sub); footer_lib(lib_hints()); draw_toast(); frame_end();
     // lazily load one visible cover per frame so the UI stays responsive
-    for(int r=scrollrow;r<scrollrow+visrows;r++) for(int c=0;c<cols;c++){ int v=r*cols+c;
+    for(int r=scrollrow;r<scrollrow+visrows+1;r++) for(int c=0;c<cols;c++){ int v=r*cols+c;
         if(v<g_nview && g_games[g_vidx[v]].cover_state==0){ load_cover(&g_games[g_vidx[v]]); return; } }
 }
 
-// Alternate library view: a vertical text list with a small cover thumbnail per row.
-#define LV_ROWH 76.0f
+// Alternate library view: plain titles on the left, the selected game's cover and details on the right.
+#define LV_ROWH 48.0f
 #define LV_TOP  92.0f
+#define LV_W    770.0f
+static void fetch_desc(Game*g);
 static void draw_cover_bg(Game*g);   // forward decl (defined below)
 static void draw_list_text(int sel){
-    float marginx=40, rowh=LV_ROWH, top=LV_TOP;
-    int vis=(int)((g_h-48-top)/rowh); if(vis<1)vis=1;
-    int scroll=g_grid_scroll;
-    if(sel<scroll)scroll=sel; if(sel>=scroll+vis)scroll=sel-vis+1; if(scroll<0)scroll=0; g_grid_scroll=scroll;
-    char sub[128]; lib_subtitle(sub,sizeof(sub));
-    frame_begin();
-    if(sel>=0 && sel<g_nview) draw_cover_bg(&g_games[g_vidx[sel]]);   // foggy backdrop of the selected cover
-    topbar(sub);
-    if(g_nview==0){ draw_empty_library(); footer_sd(lib_hints()); draw_toast(); frame_end(); return; }
-    float thumbw=46, thumbh=thumbw*1.35f;
-    for(int v=scroll;v<g_nview && v<scroll+vis;v++){ Game*g=&g_games[g_vidx[v]];
-        float ry=top+(v-scroll)*rowh;
-        if(v==sel) rect(marginx-10,ry-2,g_w-2*marginx+20,rowh-6,g_acc[0],g_acc[1],g_acc[2],0.22f);
-        float tx=marginx+4, ty=ry+3;
-        if(g->cover_state==1&&g->tex){ rect(tx,ty,thumbw,thumbh,0.05f,0.05f,0.07f,1.0f);
-            float iw=(float)g->texw,ih=(float)g->texh; if(iw<1)iw=1; if(ih<1)ih=1;
-            float s=fminf(thumbw/iw,thumbh/ih),dw=iw*s,dh=ih*s;
-            draw_image(tx+(thumbw-dw)*0.5f,ty+(thumbh-dh)*0.5f,dw,dh,g->tex);
-        } else rect(tx,ty,thumbw,thumbh,PANEL_R,PANEL_G,PANEL_B,1.0f);
-        if(g->installed) draw_installed_badge(tx,ty,thumbw);
-        float namex=tx+thumbw+18, namey=ry+rowh*0.5f+g_font.px*0.34f;
-        if(v==sel) text_scroll(&g_font,namex,namey,g_w-namex-marginx, ry, rowh-6, g->name,1.0f,1.0f,1.0f,1.0f, now_sec());
-        else       text(&g_font,namex,namey,g->name,g_w-namex-marginx,TXT_R,TXT_G,TXT_B,1.0f);
+    int vis=(int)((g_h-48-LV_TOP)/LV_ROWH); if(vis<1)vis=1;
+    int scroll=g_grid_scroll; if(sel<scroll)scroll=sel; if(sel>=scroll+vis)scroll=sel-vis+1; if(scroll<0)scroll=0; g_grid_scroll=scroll;
+    Game*sg=(sel>=0&&sel<g_nview)?&g_games[g_vidx[sel]]:NULL; if(sg) focus_tint(sg->tint);
+    static int last=-1; static double since=0; if(sg&&sg->id!=last){ last=sg->id; since=now_sec(); }
+    char sub[160]; lib_subtitle(sub,sizeof(sub));
+    frame_begin(); if(sg&&look()->sel!=SEL_BLOCK) draw_cover_bg(sg);
+    if(!sg){ draw_empty_library(); set_top_icon(); topbar(sub); footer_lib(lib_hints()); draw_toast(); frame_end(); return; }
+    for(int v=scroll;v<g_nview && v<scroll+vis;v++){ Game*g=&g_games[g_vidx[v]]; float ry=LV_TOP+(v-scroll)*LV_ROWH; int on=v==sel;
+        if(on) sel_box(28,ry,LV_W-28,LV_ROWH-4); float tx=44,base=ry+(LV_ROWH-4)*0.5f+g_mid.px*0.35f;
+        if(g_cur_pid<=0){ draw_icon(g->slug,tx,ry+6,32,1); tx+=44; }                    // mixed systems: say which one
+        char sz[24]; human_size(g->size>0?g->size:-1,sz,sizeof sz); float rx=LV_W-16; if(g->installed){ check_badge(rx-10,ry+22,22); } rx-=34; if(sz[0]){ if(on) text_r(&g_small,rx,base-1,sz,ONC); else text_r(&g_small,rx,base-1,sz,DIM); } rx-=86;
+        if(on) text_scroll(&g_mid,tx,base,rx-tx,ry,LV_ROWH-4,g->name,ONC,now_sec()); else text(&g_mid,tx,base,g->name,rx-tx,TXT);
     }
-    if(g_dl.active){ char fs[200]; int pct=g_dl.total>0?(int)(100.0*(double)g_dl.done/g_dl.total):0;
-        snprintf(fs,sizeof(fs),"Downloading %s  %d%%",g_dl.name,pct); footer(fs); }
-    else footer_sd(lib_hints());
-    draw_toast();
-    frame_end();
-    for(int v=scroll;v<g_nview && v<scroll+vis;v++) if(g_games[g_vidx[v]].cover_state==0){ load_cover(&g_games[g_vidx[v]]); break; }
+    if(g_nview>vis){ float th=vis*LV_ROWH,bh=fmaxf(30,th*vis/g_nview),y=LV_TOP+(th-bh)*scroll/(g_nview-vis); pill(LV_W+8,LV_TOP,4,th,DIM_R,DIM_G,DIM_B,0.18f); pill(LV_W+8,y,4,bh,DIM_R,DIM_G,DIM_B,0.8f); }
+    float px=LV_W+30,pw=g_w-px-28,py=LV_TOP,ph=g_h-48-LV_TOP-12; panel(px,py,pw,ph); float cw=196,chh=cw*1.35f; draw_cover(sg,px+(pw-cw)*0.5f,py+18,cw,chh,fminf(look()->rad,10));
+    float ty=py+18+chh+34; char ln[8][200]; int n; wrap_text(&g_mid,sg->name,pw-40,ln,2,&n); for(int i=0;i<n;i++,ty+=28) text(&g_mid,px+20,ty,ln[i],pw-40,TXT); ty+=2;
+    text(&g_small,px+20,ty,sg->platform[0]?sg->platform:g_cur_platform,pw-40,ACC); ty+=30;
+    const char*d=sg->desc_state==1?sg->desc:""; if(d[0]){ wrap_text(&g_small,d,pw-40,ln,8,&n); for(int i=0;i<n&&ty<py+ph-14;i++,ty+=23) text(&g_small,px+20,ty,ln[i],pw-40,DIM); }
+    set_top_icon(); topbar(sub); footer_lib(lib_hints()); draw_toast(); frame_end();
+    if(sg->cover_state==0) load_cover(sg); else if(sg->desc_state==0&&now_sec()-since>0.45) fetch_desc(sg);     // only once you stop on a game
 }
 static int list_text_hit(void){
-    if(!g_tap) return -1; if(g_tapy<LV_TOP) return -1;
-    int rrel=(int)((g_tapy-LV_TOP)/LV_ROWH); int v=g_grid_scroll+rrel;
-    if(v<0||v>=g_nview) return -1; return v;
+    if(!g_tap||g_tapy<LV_TOP||g_tapy>g_h-48||g_tapx>LV_W) return -1;
+    int v=g_grid_scroll+(int)((g_tapy-LV_TOP)/LV_ROWH); return (v<0||v>=g_nview)?-1:v;
 }
-
-// Soft, darkened wash of the cover filling the space between the top and bottom
-// bars, so the detail screen has some life without hurting text legibility.
+// Soft wash of the cover behind the detail and list screens; the veil keeps text readable.
 static void draw_cover_bg(Game*g){
     if(g->cover_state!=1 || !g->tex) return;
-    float ax=0, ay=74, aw=(float)g_w, ah=(float)g_h-48-74;
-    float iw=(float)g->texw, ih=(float)g->texh; if(iw<1)iw=1; if(ih<1)ih=1;
-    float s=fmaxf(aw/iw, ah/ih); float dw=iw*s, dh=ih*s;         // cover-fit: fill the area, crop overflow
-    int sy=(int)(g_h-(ay+ah));
-    glEnable(GL_SCISSOR_TEST); glScissor(0,sy,(int)aw,(int)ah);  // keep the crop off the bars
-    draw_image(ax+(aw-dw)*0.5f, ay+(ah-dh)*0.5f, dw, dh, g->tex);
-    glDisable(GL_SCISSOR_TEST);
-    rect(ax,ay,aw,ah, BG_R,BG_G,BG_B, 0.80f);                   // dark veil -> "foggy", keeps text readable
-    rect(ax,ay,aw,ah, g_acc[0],g_acc[1],g_acc[2], 0.05f);       // whisper of accent for warmth
+    g_blur=4; draw_fill(0,74,g_w,g_h-48-74,0,g->tex,g->texw,g->texh); g_blur=0;
+    int light=lum(look()->bg0)>0.5f; rect(0,74,g_w,g_h-48-74,g_pal.bg1[0],g_pal.bg1[1],g_pal.bg1[2],light?0.80f:0.72f);
 }
-// One navigable UI button. focused -> lights up in the theme accent; disabled ->
-// greyed, but still shows an accent focus ring when selected. Label auto-shrinks.
-static void draw_button(float x,float y,float w,float h,Font*base,int focused,int enabled,const char*label){
-    float br,bg,bb;
-    if(focused&&enabled){ br=g_acc[0]; bg=g_acc[1]; bb=g_acc[2]; }
-    else if(enabled){ br=PANEL_R; bg=PANEL_G; bb=PANEL_B; }
-    else { br=0.10f; bg=0.10f; bb=0.12f; }
-    rect(x,y,w,h,br,bg,bb,1.0f);
-    if(focused){ float t=3; const float*a=g_acc;      // accent focus ring (visible even when disabled)
-        rect(x-t,y-t,w+2*t,t,a[0],a[1],a[2],1); rect(x-t,y+h,w+2*t,t,a[0],a[1],a[2],1);
-        rect(x-t,y-t,t,h+2*t,a[0],a[1],a[2],1); rect(x+w,y-t,t,h+2*t,a[0],a[1],a[2],1); }
-    float tr,tg,tb;
-    if(focused&&enabled){ tr=g_on[0]; tg=g_on[1]; tb=g_on[2]; }
-    else if(enabled){ tr=TXT_R; tg=TXT_G; tb=TXT_B; }
-    else { tr=0.45f; tg=0.47f; tb=0.52f; }
-    text_fit_center(base,&g_small,x+w*0.5f,y+h*0.5f+base->px*0.34f,w-18,label,tr,tg,tb,1.0f);
+// One navigable UI button. kind: 0 normal, 1 dangerous (red when focused).
+static void draw_button_ex(float x,float y,float w,float h,Font*base,int focused,int enabled,const char*label,const char*sub,int kind){
+    const Look*L=look(); float tr,tg,tb;
+    if(focused&&enabled&&kind==1){ if(L->shadow>0) rbox(x+3,y+3,w,h,L->rad,0.05f,0.05f,0.05f,1,NULL,0); rbox(x,y,w,h,L->rad,BAD,L->line,L->lw>1.6f?L->lw:0); tr=tg=tb=1; }
+    else if(focused&&enabled){ sel_box(x,y,w,h); tr=g_on[0]; tg=g_on[1]; tb=g_on[2]; }
+    else { if(focused){ float ln[4]={g_acc[0],g_acc[1],g_acc[2],0.9f}; rbox(x,y,w,h,L->rad,L->panel[0],L->panel[1],L->panel[2],L->panel[3],ln,3); } else panel(x,y,w,h);
+        tr=enabled?TXT_R:DIM_R; tg=enabled?TXT_G:DIM_G; tb=enabled?TXT_B:DIM_B; if(kind==1&&enabled&&!focused){ tr=0.90f; tg=0.36f; tb=0.38f; if(lum(L->bg0)>0.5f){ tr=0.72f; tg=0.12f; tb=0.14f; } } }
+    float a=enabled?1.0f:0.75f, cy=y+h*0.5f+base->px*0.34f; if(sub&&sub[0]){ cy-=11; text_fit_center(&g_small,NULL,x+w*0.5f,cy+25,w-24,sub,tr,tg,tb,a*0.80f); }
+    text_fit_center(base,&g_small,x+w*0.5f,cy,w-24,label,tr,tg,tb,a);
 }
 static int game_local_path(const Game*g,char*out,int osz);    // defined with the download helpers below
 
-// The detail screen's action buttons: a 2-col grid (0..5) then a full-width Delete (6).
-enum { D_DOWNLOAD, D_PLAY, D_DELETE, D_SAVE_UP, D_SAVE_DN, D_STATE_UP, D_STATE_DN, D_NBTN };
+// The detail screen's action buttons, top to bottom.
+enum { D_DOWNLOAD, D_PLAY, D_SAVES, D_DELETE, D_NBTN };
+#define DB_X 400.0f
+#define DB_W 400.0f
+#define DB_G 14.0f
+static void detail_btn(int b,float*x,float*y,float*w,float*h){ float half=(DB_W-DB_G)/2; switch(b){
+    case D_DOWNLOAD: *x=DB_X+half+DB_G; *y=286; *w=half; *h=78; break; case D_PLAY: *x=DB_X; *y=286; *w=half; *h=78; break;
+    case D_SAVES: *x=DB_X; *y=378; *w=DB_W; *h=78; break; default: *x=DB_X; *y=470; *w=DB_W; *h=56; } }
 
 // Pull the full rom record once to get its IGDB summary, when the games list didn't include one.
 static void fetch_desc(Game*g){
     g->desc_state=2;                                       // assume none unless we parse one
-    if(g_host[0]==0) return;
+    if(g_host[0]==0||g_cur_pid==-1) return;
     char auth[320]; make_auth(auth,sizeof(auth));
     char path[64]; snprintf(path,sizeof(path),"/api/roms/%d",g->id);
     int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0) return;
@@ -1026,127 +1063,86 @@ static void fetch_desc(Game*g){
     char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
     cJSON*root=cJSON_Parse(body); if(!root) return;
     cJSON*js=cJSON_GetObjectItem(root,"summary");
-    if(cJSON_IsString(js)&&js->valuestring[0]){ copy_field(g->desc,sizeof(g->desc),js->valuestring); g->desc_state=1; }
+    if(cJSON_IsString(js)&&js->valuestring[0]){ fold_ascii(g->desc,sizeof(g->desc),js->valuestring); g->desc_state=1; }
     cJSON_Delete(root);
 }
-// A description panel that gently auto-scrolls (vertical ping-pong) if the text overflows its box,
-// beginning ~1.5 s after the detail screen opened. Clipped to the box with the GL scissor.
+// A description panel that gently auto-scrolls (vertical ping-pong) if the text overflows its box.
 static void draw_desc(Game*g,float x,float y,float w,float h,double open_t){
-    text(&g_small,x,y-12,"ABOUT",w,DIM_R,DIM_G,DIM_B,1.0f);
-    rect(x,y,w,h, 0.04f,0.04f,0.06f,0.60f);
-    const char*d = (g->desc_state==1&&g->desc[0]) ? g->desc
-                 : (g->desc_state==2 ? "No description available." : "Loading description...");
-    char lines[48][160]; int nl=0; char cur[160]; cur[0]=0; float maxw=w-28;
-    for(const char*p=d; *p && nl<48; ){
-        while(*p==' ')p++;
-        if(*p=='\n'){ if(nl<48)copy_field(lines[nl++],sizeof(lines[0]),cur); cur[0]=0; p++; continue; }
-        const char*we=p; while(*we && *we!=' ' && *we!='\n')we++;
-        int wl=(int)(we-p); if(wl<=0) break; if(wl>159)wl=159;
-        char word[160]; memcpy(word,p,wl); word[wl]=0; p=we;
-        char trial[320]; snprintf(trial,sizeof(trial),"%s%s%s",cur,cur[0]?" ":"",word);
-        if(!cur[0] || text_w(&g_font,trial)<=maxw) copy_field(cur,sizeof(cur),trial);
-        else { if(nl<48)copy_field(lines[nl++],sizeof(lines[0]),cur); copy_field(cur,sizeof(cur),word); }
-    }
-    if(cur[0] && nl<48) copy_field(lines[nl++],sizeof(lines[0]),cur);
-    float lh=28, pad=12, boxh=h-2*pad, contentH=nl*lh, off=0;
-    if(contentH>boxh){ float range=contentH-boxh, sp=26.0f, hold=2.0f, period=range/sp, full=2*(period+hold);
-        double tt=now_sec()-open_t-1.5; if(tt<0)tt=0; float ph=fmodf((float)tt,full);
-        if(ph<hold) off=0; else if(ph<hold+period) off=(ph-hold)*sp;
-        else if(ph<2*hold+period) off=range; else off=range-(ph-2*hold-period)*sp;
+    panel(x,y,w,h); text(&g_small,x+18,y+30,"About",w,ACC);
+    const char*d = (g->desc_state==1&&g->desc[0]) ? g->desc : (g->desc_state==2 ? "No description available." : "Loading description...");
+    static char lines[60][200]; int nl=0; wrap_text(&g_small,d,w-36,lines,60,&nl);
+    float lh=26, y0=y+42, boxh=h-56, contentH=nl*lh+6, off=0;
+    if(contentH>boxh){ float range=contentH-boxh, sp=22.0f, hold=2.5f, period=range/sp, full=2*(period+hold);
+        double tt=now_sec()-open_t-2; if(tt<0)tt=0; float ph=(float)fmod(tt,full);
+        if(ph<hold) off=0; else if(ph<hold+period) off=(ph-hold)*sp; else if(ph<2*hold+period) off=range; else off=range-(ph-2*hold-period)*sp;
         if(off<0)off=0; if(off>range)off=range; }
-    int sy=(int)(g_h-(y+pad+boxh)), sh=(int)boxh;
-    glEnable(GL_SCISSOR_TEST); glScissor((int)x,sy<0?0:sy,(int)w,sh<0?0:sh);
-    for(int i=0;i<nl;i++){ float ly=y+pad+(i+1)*lh-off; if(ly<y-lh||ly>y+h+lh) continue;
-        text(&g_font,x+14,ly,lines[i],maxw,TXT_R,TXT_G,TXT_B,1.0f); }
-    glDisable(GL_SCISSOR_TEST);
+    clip(x,y0,w,boxh); for(int i=0;i<nl;i++){ float ly=y0+(i+1)*lh-6-off; if(ly<y0-lh||ly>y0+boxh+lh) continue; text(&g_small,x+18,ly,lines[i],0,TXT); } unclip();
 }
-
+static void saves_summary(const Game*g,char*out,int osz);      // "2 saves, 3 states on this console"
 static void draw_detail(int sel,int bsel){
     Game*g=&g_games[sel];
     if(g->cover_state==0) load_cover(g);                   // fetch this game's art on first view
     if(g->desc_state==0) fetch_desc(g);                    // and its description (once)
-    frame_begin();
-    draw_cover_bg(g);                                      // foggy backdrop behind everything
-    topbar("Game details");
-
-    // --- cover art, top-left: natural aspect, no letterbox bars ---
-    float cvx=56, cvy=104, maxw=300, maxh=432;
-    if(g->cover_state==1 && g->tex){
-        float iw=(float)g->texw, ih=(float)g->texh; if(iw<1)iw=1; if(ih<1)ih=1;
-        float s=fminf(maxw/iw,maxh/ih); float dw=iw*s, dh=ih*s;
-        draw_image(cvx,cvy,dw,dh,g->tex);
-    } else {
-        rect(cvx,cvy,maxw,maxw*1.35f, 0.08f,0.08f,0.10f,0.85f);
-        text(&g_font,cvx+14,cvy+maxw*0.62f,g->name,maxw-28,DIM_R,DIM_G,DIM_B,1.0f);
-    }
-
-    // --- info column, to the right of the cover (kept left of the description panel) ---
-    float ix=400, iy=148, infow=800-ix; char line[320];
-    text(&g_big,ix,iy,g->name,infow,TXT_R,TXT_G,TXT_B,1.0f); iy+=54;
-    snprintf(line,sizeof(line),"Platform:  %s",g->platform); text(&g_font,ix,iy,line,infow,DIM_R,DIM_G,DIM_B,1.0f); iy+=38;
-    snprintf(line,sizeof(line),"ROM id:    %d",g->id);        text(&g_font,ix,iy,line,infow,DIM_R,DIM_G,DIM_B,1.0f); iy+=38;
-    snprintf(line,sizeof(line),"File:      %s",g->path);      text(&g_font,ix,iy,line,infow,DIM_R,DIM_G,DIM_B,1.0f);
-
-    char rompath[700]; int have=game_local_path(g,rompath,sizeof(rompath));   // already on the SD card?
-
-    // --- navigable buttons: Download / Open in emulator, then a full-width Delete ---
-    float ix0=400, bw=400, gap=14, half=(bw-gap)/2, cx2=ix0+half+gap;
-    float r0y=300, r0h=80;                                 // Download / Open in emulator
-    draw_button(ix0, r0y, half,r0h, &g_font,  bsel==D_DOWNLOAD, 1,    "Download");
-    // "Open in emulator" only once the ROM is on the SD card; greyed + "Download first" before.
-    draw_button(cx2, r0y, half,r0h, &g_small, bsel==D_PLAY,     have, have?"Open in emulator":"Download first");
-
-    // --- full-width red Delete button ---
-    float dy=r0y+r0h+gap, dh=60; int dfoc=(bsel==D_DELETE);
-    float dr = have?(dfoc?0.95f:0.74f):0.22f, dgc=have?0.20f:0.13f, dbc=have?0.20f:0.14f;
-    rect(ix0,dy,bw,dh, dr,dgc,dbc,1.0f);
-    if(dfoc){ float t=3; rect(ix0-t,dy-t,bw+2*t,t,1,1,1,0.9f); rect(ix0-t,dy+dh,bw+2*t,t,1,1,1,0.9f);
-              rect(ix0-t,dy-t,t,dh+2*t,1,1,1,0.9f); rect(ix0+bw,dy-t,t,dh+2*t,1,1,1,0.9f); }
-    float dt=have?1.0f:0.5f;
-    text_fit_center(&g_font,&g_small,ix0+bw*0.5f,dy+dh*0.5f+g_font.px*0.34f,bw-18,"Delete download",dt,dt*0.92f,dt*0.92f,1.0f);
-
-#if ROMM_SAVESYNC
-    // --- save / save-state sync (2x2): upload/download each, enabled once a server+login is set ---
-    int sync_ok = g_host[0] && g_user[0];
-    float sh=56, s2y=dy+dh+gap, s3y=s2y+sh+gap;
-    draw_button(ix0, s2y, half,sh, &g_small, bsel==D_SAVE_UP,  sync_ok, "Upload save");
-    draw_button(cx2, s2y, half,sh, &g_small, bsel==D_SAVE_DN,  sync_ok, "Download save");
-    draw_button(ix0, s3y, half,sh, &g_small, bsel==D_STATE_UP, sync_ok, "Upload state");
-    draw_button(cx2, s3y, half,sh, &g_small, bsel==D_STATE_DN, sync_ok, "Download state");
-#endif
-
-    // --- description panel, to the right of the buttons (auto-scrolls if long) ---
-    float dx=ix0+bw+24; float dw2=g_w-dx-40; if(dw2>120){ float dpy=r0y-24, dph=(g_h-48)-dpy-24; draw_desc(g,dx,dpy,dw2,dph,g_detail_open_t); }
-
-    footer_sd("D-pad / touch   A select   B back   L/R tabs");
-    draw_toast();
-    frame_end();
+    focus_tint(g->tint); frame_begin(); if(look()->sel!=SEL_BLOCK) draw_cover_bg(g);
+    float cvx=56, cvy=104, mw=300, mh=430, rad=fminf(look()->rad,12);
+    if(g->cover_state==1&&g->tex){ float s=fminf(mw/g->texw,mh/g->texh),dw=g->texw*s,dh=g->texh*s; if(look()->shadow>0) rbox(cvx+6,cvy+6,dw,dh,rad,0.05f,0.05f,0.05f,1,NULL,0); draw_image_ex(cvx,cvy,dw,dh,rad,1,g->tex,0,0,1,1); if(look()->lw>1.6f) rbox(cvx,cvy,dw,dh,rad,0,0,0,0,look()->line,look()->lw); }
+    else draw_cover(g,cvx,cvy,mw,mw*1.35f,rad);
+    char ln[2][200]; int n; float iw=g_w-DB_X-40; Font*tf=text_w(&g_big,g->name)<=iw?&g_big:&g_font; wrap_text(tf,g->name,iw,ln,2,&n); float ty=tf==&g_big?142:128; for(int i=0;i<n;i++,ty+=34) text(tf,DB_X,ty,ln[i],iw,TXT);
+    char rompath[700]; int have=game_local_path(g,rompath,sizeof(rompath));
+    float cx=DB_X,cy=188; draw_icon(g->slug,cx,cy-6,40,1); cx+=50; text(&g_mid,cx,cy+22,g->platform[0]?g->platform:g_cur_platform,300,TXT); cx+=fminf(300,text_w(&g_mid,g->platform[0]?g->platform:g_cur_platform))+20;
+    char sz[24]; human_size(g->size>0?g->size:-1,sz,sizeof sz); if(sz[0]) cx+=chip(cx,cy,sz,DIM_R,DIM_G,DIM_B,0.22f)+10; if(have) chip(cx,cy,"On this console",GOOD);
+    text(&g_small,DB_X,cy+58,have?rompath+(strncmp(rompath,"sdmc:",5)?0:5):(g->fsname[0]?g->fsname:g->path),iw,DIM);
+    float x,y,w,h; detail_btn(D_PLAY,&x,&y,&w,&h); draw_button_ex(x,y,w,h,&g_font,bsel==D_PLAY,have,"Play",have?emu_name(emu_for_game(g)):"Download it first",0);
+    detail_btn(D_DOWNLOAD,&x,&y,&w,&h); int q=g_dl.active&&g_dl.id==g->id; char ds[40]=""; if(q) snprintf(ds,sizeof ds,"%d%%",g_dl.total>0?(int)(100.0*g_dl.done/g_dl.total):0); else if(sz[0]) snprintf(ds,sizeof ds,"%s",sz);
+    draw_button_ex(x,y,w,h,&g_font,bsel==D_DOWNLOAD,!have,q?"Downloading":have?"Downloaded":"Download",have?"":ds,0);
+    char ss[96]; saves_summary(g,ss,sizeof ss); detail_btn(D_SAVES,&x,&y,&w,&h); draw_button_ex(x,y,w,h,&g_font,bsel==D_SAVES,1,"Saves & states",ss,0);
+    detail_btn(D_DELETE,&x,&y,&w,&h); draw_button_ex(x,y,w,h,&g_mid,bsel==D_DELETE,have,"Delete download","",1);
+    float dx=DB_X+DB_W+24; draw_desc(g,dx,286,g_w-dx-40,g_h-48-286-22,g_detail_open_t);
+    copy_field(g_topicon,sizeof g_topicon,g->slug); topbar(g->platform[0]?g->platform:g_cur_platform); footer_sd("A Select|RS Play|B Back"); draw_toast(); frame_end();
 }
 
+// ------------------------------------------------------------------ systems
+#define PG_COLS 5
+#define PG_TOP  92.0f
+#define PG_CW   240.0f
+#define PG_CH   188.0f
+#define PL_ROWH 62.0f
+static int installed_in(const char*slug);
+static int plat_rows(void){ return (g_nplat+PG_COLS-1)/PG_COLS; }
+static float g_plat_px=0;
 static void draw_platforms(int sel){
-    int scroll=g_plat_scroll; int vis=visible_rows();
-    if(sel<scroll)scroll=sel; if(sel>=scroll+vis)scroll=sel-vis+1; if(scroll<0)scroll=0;
-    g_plat_scroll=scroll;
-    char sub[64]; snprintf(sub,sizeof(sub),"Systems  (%d/%d)",g_nplat?sel+1:0,g_nplat);
-    frame_begin(); topbar(sub);
-    float top=84, rh=46;
-    for(int i=scroll;i<g_nplat&&i<scroll+vis;i++){ float ry=top+(i-scroll)*rh;
-        if(i==sel) rect(20,ry,g_w-40,rh-4,g_acc[0],g_acc[1],g_acc[2],0.85f);
-        float base=ry+rh*0.5f+g_font.px*0.34f;
-        float nr=(i==sel)?g_on[0]:TXT_R,ng=(i==sel)?g_on[1]:TXT_G,nb=(i==sel)?g_on[2]:TXT_B;
-        text(&g_font,44,base,g_platforms[i].name,760,nr,ng,nb,1.0f);
-        char cnt[32]; snprintf(cnt,sizeof(cnt),"%d games",g_platforms[i].count);
-        text(&g_font,g_w-260,base,cnt,220,DIM_R,DIM_G,DIM_B,1.0f);
+    char sub[64]; snprintf(sub,sizeof(sub),"%d systems",g_nplat);
+    if(sel>=0&&sel<g_nplat){ Icon*ic=get_icon(g_platforms[sel].slug); if(ic) focus_tint(ic->tint); }
+    frame_begin(); const Look*L=look();
+    if(g_pview==0){                                          // cards with the system's controller
+        int vis=(int)((g_h-48-PG_TOP)/PG_CH); if(vis<1)vis=1; int row=sel/PG_COLS,sc=g_plat_scroll; if(row<sc)sc=row; if(row>=sc+vis)sc=row-vis+1; if(sc>plat_rows()-1)sc=plat_rows()-1; if(sc<0)sc=0; g_plat_scroll=sc;
+        float target=sc*PG_CH; g_plat_px+=(target-g_plat_px)*0.30f; if(fabsf(target-g_plat_px)<0.5f) g_plat_px=target;
+        for(int i=0;i<g_nplat;i++){ float x=40+(i%PG_COLS)*PG_CW+8,y=PG_TOP+(i/PG_COLS)*PG_CH-g_plat_px,w=PG_CW-16,h=PG_CH-16; if(y+h<60||y>g_h-48) continue; clip(0,74,g_w,g_h-48-74); int on=i==sel; Platform*p=&g_platforms[i];
+            if(on) sel_box(x-3,y-3,w+6,h+6); else panel(x,y,w,h); float ib=on?104:96; draw_icon(p->slug,x+(w-ib)*0.5f,y+58-ib*0.5f+(text_w(&g_small,p->name)>w-20?-4:4),ib,1);
+            float nw=w-20; if(text_w(&g_small,p->name)<=nw){ if(on) text_fit_center(&g_mid,&g_small,x+w*0.5f,y+h-36,nw,p->name,ONC); else text_fit_center(&g_mid,&g_small,x+w*0.5f,y+h-36,nw,p->name,TXT); }
+            else { char ln[2][200]; int n; wrap_text(&g_small,p->name,nw,ln,2,&n); for(int q=0;q<n;q++){ if(on) text_fit_center(&g_small,NULL,x+w*0.5f,y+h-(n==2?51:36)+q*20,nw,ln[q],ONC); else text_fit_center(&g_small,NULL,x+w*0.5f,y+h-(n==2?51:36)+q*20,nw,ln[q],TXT); } }
+            char c[48]; int in=installed_in(p->slug); if(in) snprintf(c,sizeof c,"%d game%s, %d here",p->count,p->count==1?"":"s",in); else snprintf(c,sizeof c,"%d game%s",p->count,p->count==1?"":"s"); if(on) text_fit_center(&g_small,NULL,x+w*0.5f,y+h-13,w-20,c,g_on[0],g_on[1],g_on[2],0.85f); else text_fit_center(&g_small,NULL,x+w*0.5f,y+h-13,w-20,c,DIM); }
+    } else {                                                 // one line per system
+        int vis=(int)((g_h-48-PG_TOP)/PL_ROWH); int sc=g_plat_scroll; if(sel<sc)sc=sel; if(sel>=sc+vis)sc=sel-vis+1; if(sc>g_nplat-1)sc=g_nplat-1; if(sc<0)sc=0; g_plat_scroll=sc;
+        for(int i=sc;i<g_nplat&&i<sc+vis;i++){ float y=PG_TOP+(i-sc)*PL_ROWH; int on=i==sel; Platform*p=&g_platforms[i]; if(on) sel_box(28,y,g_w-56,PL_ROWH-4); else if(L->lw>1.6f) panel(28,y,g_w-56,PL_ROWH-8);
+            draw_icon(p->slug,46,y+6,46,1); float base=y+(PL_ROWH-4)*0.5f+g_font.px*0.34f; if(on) text(&g_font,114,base,p->name,700,ONC); else text(&g_font,114,base,p->name,700,TXT);
+            char c[48]; int in=installed_in(p->slug); snprintf(c,sizeof c,"%d",p->count); if(on) text_r(&g_font,g_w-52,base,c,ONC); else text_r(&g_font,g_w-52,base,c,DIM); if(in){ snprintf(c,sizeof c,"%d on this console",in); if(on) text_r(&g_small,g_w-150,base-1,c,ONC); else text_r(&g_small,g_w-150,base-1,c,DIM); } }
     }
-    footer("Up/Down move   A open system   B menu   + exit");
-    frame_end();
+    unclip(); topbar(sub); footer_lib("A Open|X Search everything|Y View|+ Exit"); draw_toast(); frame_end();
+}
+static int plat_hit(void){
+    if(!g_tap||g_tapy<PG_TOP||g_tapy>g_h-48) return -1; int i;
+    if(g_pview==0){ if(g_tapx<40||g_tapx>=40+PG_COLS*PG_CW) return -1; i=(g_plat_scroll+(int)((g_tapy-PG_TOP)/PG_CH))*PG_COLS+(int)((g_tapx-40)/PG_CW); } else i=g_plat_scroll+(int)((g_tapy-PG_TOP)/PL_ROWH);
+    return i>=0&&i<g_nplat?i:-1;
 }
 
-static void draw_result(void){
-    frame_begin(); topbar("");
-    text(&g_font,60,180,g_result,g_w-120,TXT_R,TXT_G,TXT_B,1.0f);
-    footer("B back to list");
-    frame_end();
+// ------------------------------------------------------------------ dialogs
+// Draws `under` first (without presenting it), dims it, then a centred box. Returns the box's top-left.
+static void (*g_under)(void)=NULL;
+static void dialog_begin(float w,float h,const char*title,float*bx,float*by){
+    if(g_under){ g_hold=1; g_under(); g_hold=0; } else { frame_begin(); topbar(""); }
+    rect(0,0,g_w,g_h,0,0,0,0.55f); *bx=(g_w-w)*0.5f; *by=(g_h-h)*0.5f; const Look*L=look(); float c[3]; for(int i=0;i<3;i++) c[i]=L->panel[3]<0.99f?g_pal.bg0[i]*0.8f+0.05f:L->panel[i];
+    if(L->shadow>0) rbox(*bx+8,*by+8,w,h,L->rad,0.05f,0.05f,0.05f,1,NULL,0); float ln[4]={L->line[0],L->line[1],L->line[2],fmaxf(L->line[3],0.14f)}; rbox(*bx,*by,w,h,L->rad+4,c[0],c[1],c[2],1,ln,fmaxf(L->lw,1)); text(&g_font,*bx+30,*by+48,title,w-60,TXT);
 }
 
 #define MAX_DLF 512
@@ -1266,30 +1262,24 @@ static int rebuild_all_playlists(void){
 
 static void draw_downloads(int sel){
     frame_begin();
-    char sub[64]; snprintf(sub,sizeof(sub),"%d files",g_ndlf);
+    char sub[64]; snprintf(sub,sizeof(sub),"%d file%s",g_ndlf,g_ndlf==1?"":"s");
     topbar(sub);
     float top=90;
     if(g_dl.active || g_dl.state==2 || g_dl.state==3){
-        rect(20,84,g_w-40,100,PANEL_R,PANEL_G,PANEL_B,1.0f);
+        panel(28,86,g_w-56,102);
         if(g_dl.active){
-            char ln[220]; if(g_qcount>0) snprintf(ln,sizeof(ln),"Downloading: %s   (+%d queued)",g_dl.name,g_qcount);
-            else snprintf(ln,sizeof(ln),"Downloading: %s",g_dl.name);
-            text(&g_font,36,110,ln,g_w-72,TXT_R,TXT_G,TXT_B,1.0f);
-            double frac=g_dl.total>0?(double)g_dl.done/g_dl.total:0; if(frac>1)frac=1;
-            // size + percent + live speed, sitting ABOVE the bar
-            char nums[128]; double mb=g_dl.done/1048576.0, sp=g_dl.rate/1048576.0;
-            if(g_dl.total>0) snprintf(nums,sizeof(nums),"%.1f / %.1f MB   %d%%   %.2f MB/s",mb,g_dl.total/1048576.0,(int)(frac*100),sp);
-            else             snprintf(nums,sizeof(nums),"%.1f MB   %.2f MB/s",mb,sp);
-            text(&g_font,36,142,nums,g_w-72,DIM_R,DIM_G,DIM_B,1.0f);
-            float bx=36,by=152,bw=g_w-72,bh=16;
-            rect(bx,by,bw,bh,0.08f,0.08f,0.10f,1.0f);
-            rect(bx,by,(float)(bw*frac),bh,g_acc[0],g_acc[1],g_acc[2],1.0f);
+            char ln[220]; if(g_qcount>0) snprintf(ln,sizeof(ln),"%s   (+%d queued)",g_dl.name,g_qcount); else snprintf(ln,sizeof(ln),"%s",g_dl.name);
+            draw_icon(g_dl.slug,46,98,64,1); text(&g_mid,128,118,ln,g_w-190,TXT);
+            double frac=g_dl.total>0?(double)g_dl.done/g_dl.total:0; if(frac>1)frac=1; char nums[128]; double mb=g_dl.done/1048576.0, sp=g_dl.rate/1048576.0; long left=g_dl.rate>1000&&g_dl.total>0?(long)((g_dl.total-g_dl.done)/g_dl.rate):-1;
+            if(g_dl.total>0) snprintf(nums,sizeof(nums),"%.1f of %.1f MB   %d%%   %.1f MB/s",mb,g_dl.total/1048576.0,(int)(frac*100),sp); else snprintf(nums,sizeof(nums),"%.1f MB   %.1f MB/s",mb,sp);
+            text(&g_small,128,146,nums,g_w-400,DIM); if(left>=0){ char tl[48]; if(left>=60) snprintf(tl,sizeof tl,"about %ld min left",(left+30)/60); else snprintf(tl,sizeof tl,"%ld sec left",left); text_r(&g_small,g_w-52,146,tl,DIM); }
+            bar_progress(128,160,g_w-180,12,frac);
         } else if(g_dl.state==3){
-            char ln[240]; snprintf(ln,sizeof(ln),"Failed (incomplete): %s  -  delete the file and re-download",g_dl.name);
-            text(&g_font,36,132,ln,g_w-72,0.95f,0.42f,0.42f,1.0f);
+            char ln[240]; snprintf(ln,sizeof(ln),"Download of %s didn't finish. Queue it again from the Library.",g_dl.name);
+            text(&g_mid,52,145,ln,g_w-104,0.95f,0.42f,0.42f,1.0f);
         } else {
             char ln[200]; snprintf(ln,sizeof(ln),"Finished: %s",g_dl.name);
-            text(&g_font,36,132,ln,g_w-72,g_acc[0],g_acc[1],g_acc[2],1.0f);
+            text(&g_mid,52,145,ln,g_w-104,ACC);
         }
         top=200;
     }
@@ -1298,15 +1288,16 @@ static void draw_downloads(int sel){
     g_dl_scroll=scroll;
     if(g_ndlf==0) text(&g_font,60,top+40,"No downloads yet. Grab a game from the Library tab.",g_w-120,DIM_R,DIM_G,DIM_B,1.0f);
     for(int i=scroll;i<g_ndlf&&i<scroll+vis;i++){ float ry=top+(i-scroll)*rh;
-        if(i==sel) rect(20,ry,g_w-40,rh-4,g_acc[0],g_acc[1],g_acc[2],0.85f);
-        float base=ry+rh*0.5f+g_font.px*0.34f;
+        if(i==sel) sel_box(28,ry,g_w-56,rh-4);
+        float base=ry+rh*0.5f+g_mid.px*0.34f;
+        { char sl[40]; snprintf(sl,sizeof sl,"%.*s",(int)strcspn(g_dlf[i],"/"),g_dlf[i]); draw_icon(strchr(g_dlf[i],'/')?sl:"default",44,ry+3,32,1); }
         char sz[24]; human_size(g_dlfsz[i],sz,sizeof(sz));
-        float szw = sz[0]? text_w(&g_font,sz)+28 : 0;        // reserve room so the name never overlaps the size
-        text(&g_font,44,base,g_dlf[i],g_w-80-szw,(i==sel)?g_on[0]:TXT_R,(i==sel)?g_on[1]:TXT_G,(i==sel)?g_on[2]:TXT_B,1.0f);
-        if(sz[0]) text(&g_font,g_w-28-text_w(&g_font,sz),base,sz,0,(i==sel)?g_on[0]:DIM_R,(i==sel)?g_on[1]:DIM_G,(i==sel)?g_on[2]:DIM_B,1.0f);
+        float szw = sz[0]? text_w(&g_small,sz)+28 : 0;        // reserve room so the name never overlaps the size
+        text(&g_mid,84,base,(strchr(g_dlf[i],'/')?strchr(g_dlf[i],'/')+1:g_dlf[i]),g_w-140-szw,(i==sel)?g_on[0]:TXT_R,(i==sel)?g_on[1]:TXT_G,(i==sel)?g_on[2]:TXT_B,1.0f);
+        if(sz[0]) text(&g_small,g_w-48-text_w(&g_small,sz),base,sz,0,(i==sel)?g_on[0]:DIM_R,(i==sel)?g_on[1]:DIM_G,(i==sel)?g_on[2]:DIM_B,1.0f);
     }
-    footer_sd(g_ndlf>0 ? "Up/Down   Minus delete   Y clear queue   L/R tabs   + exit"
-                       : "L/R switch tab   Up/Down scroll   + exit");
+    footer_sd(g_ndlf>0 ? "- Delete file|Y Clear queue|L/R Tabs|+ Exit"
+                       : "L/R Tabs|+ Exit");
     draw_toast();   // so the + quit and Minus delete confirmation prompts show on this screen too
     frame_end();
 }
@@ -1315,7 +1306,8 @@ static void draw_downloads(int sel){
 enum { FB_DLDIR, FB_RA_PLAYLIST, FB_RA_SAVES, FB_RA_STATES, FB_RA_NRO,
        FB_CUST_NRO, FB_CUST_GAMES, FB_CUST_SAVES, FB_CUST_STATES };   // custom-emulator targets use g_fb.emu
 // Main Settings screen (server/login/downloads moved into the Server setup submenu below).
-enum { S_SERVERSETUP, S_MISSING, S_THEME, S_EMU, S_UPDATE, S_CHANGELOG, NSET };
+#define SET_RH 71.0f
+enum { S_SERVERSETUP, S_MISSING, S_LOOK, S_THEME, S_EMU, S_AUTOSAVE, S_UPDATE, S_CHANGELOG, NSET };
 // Missing-downloads scan state: per-system missing counts, and the game list for the drill-in screen.
 static int  g_nmiss=0, g_miss_total=0, g_miss_scanned=0;
 static struct { int pid, missing, total; long bytes; } g_miss[MAX_PLATFORMS];
@@ -1324,28 +1316,19 @@ static struct { int id; char name[128]; char slug[32]; long size; } g_mg[1000];
 // Server setup submenu rows.
 enum { SV_SERVER, SV_USER, SV_PASS, SV_TEST, SV_DLDIR, SV_BETA, SV_CLEAR, NSVSET };
 enum { R_NRO, R_PLAYLIST,
-#if ROMM_SAVESYNC
        R_SAVES, R_STATES,
-#endif
        R_CONSOLES, R_REBUILD, NRSET }; // RetroArch fixed rows (dynamic per-console rows follow)
 enum { P_NRO, P_GAMES,
-#if ROMM_SAVESYNC
        P_SAVES, P_STATES,
-#endif
        P_CONSOLES,
-#if ROMM_SAVESYNC
-       P_IDMODE,
-#endif
        P_MENU, NPSET }; // custom-emulator config rows
 
 // Draw one label/value settings row with the shared look. Returns the row's top y.
 static float settings_row(int i,int sel,float y,float rh,const char*label,const char*val){
-    float ry=y+i*rh;
-    if(i==sel) rect(30,ry,g_w-60,rh-8,g_acc[0],g_acc[1],g_acc[2],0.85f);
-    // Label in the body font up top; the subtext/value below it in the smaller font so the
-    // two lines don't crowd each other. Baselines are spaced for the taller row height.
-    text(&g_font, 50,ry+26,label,g_w-100,(i==sel)?g_on[0]:DIM_R,(i==sel)?g_on[1]:DIM_G,(i==sel)?g_on[2]:DIM_B,1.0f);
-    text(&g_small,52,ry+50,val,  g_w-104,(i==sel)?g_on[0]:TXT_R,(i==sel)?g_on[1]:TXT_G,(i==sel)?g_on[2]:TXT_B,1.0f);
+    float ry=y+i*rh; int on=i==sel; if(ry+rh<74||ry>g_h-48) return ry;
+    if(on) sel_box(28,ry,g_w-56,rh-6); else if(look()->lw>1.6f||look()->panel[3]>0.99f||look()->sel==SEL_GLASS) panel(28,ry,g_w-56,rh-6);
+    if(on){ text(&g_mid,48,ry+rh*0.42f,label,g_w-440,ONC); text(&g_small,48,ry+rh*0.42f+22,val,g_w-110,g_on[0],g_on[1],g_on[2],0.82f); }
+    else  { text(&g_mid,48,ry+rh*0.42f,label,g_w-440,TXT); text(&g_small,48,ry+rh*0.42f+22,val,g_w-110,DIM); }
     return ry;
 }
 // --- hover tooltip: after the focused row sits still for ~3s, show a description panel ---
@@ -1364,9 +1347,8 @@ static void draw_tip_box(const char*desc){
     }
     if(cur[0] && nl<4) copy_field(lines[nl++],sizeof(lines[0]),cur);
     float lh=32, bh=pad*2+nl*lh; float by=g_h-56-bh;
-    rect(bx,by,bw,bh, 0.05f,0.05f,0.07f,0.97f);
-    rect(bx,by,bw,3, g_acc[0],g_acc[1],g_acc[2],1.0f);              // accent top edge
-    for(int i=0;i<nl;i++) text(&g_font,bx+pad,by+pad+22+i*lh,lines[i],maxw,TXT_R,TXT_G,TXT_B,1.0f);
+    float tl[4]={g_acc[0],g_acc[1],g_acc[2],1}; rbox(bx,by,bw,bh,look()->rad,0.06f,0.065f,0.085f,0.97f,tl,2);
+    for(int i=0;i<nl;i++) text(&g_font,bx+pad,by+pad+22+i*lh,lines[i],maxw,1,1,1,1);
 }
 // Call every frame from a settings screen with a unique key for the focused row + its description.
 static void hover_tip(int key,const char*desc){
@@ -1376,6 +1358,25 @@ static void hover_tip(int key,const char*desc){
 static const char* CHANGELOG =
 "romM2NX  -  what's new\n"
 "\n"
+"2.0.0\n"
+"- SAVES & STATES: every game now has a Saves & states screen. It shows what's on\n"
+"  this console next to what's on your RomM server, and copies either way.\n"
+"- It finds saves by itself, the way each emulator really stores them: RetroArch,\n"
+"  SW2NES, SW2SNES, SW2PS2 memory cards, PPSSPP, Dolphin and melonDS.\n"
+"- Nothing is lost: whatever a download replaces is backed up first and can be put\n"
+"  back from the Backups list. Uploaded saves are kept as versions on the server.\n"
+"- Settings > Save backup can send a game's save to RomM after you've played it.\n"
+"- NEW LOOK, in full 1080p: nine styles under Settings > Look (Cover Colors,\n"
+"  Acrylic, Brutal, Midnight, Daylight, Synthwave, Terminal, Pocket) and 20 accents.\n"
+"- Your systems now show RomM's own controller icons, as cards or a list (Y).\n"
+"- A cleaner game list with the cover and description beside it (Y in a system).\n"
+"- RetroArch starts the right core for many more systems, including PlayStation,\n"
+"  Master System, Game Gear, Dreamcast and TurboGrafx-16.\n"
+"- Games you already have are added to the offline library by themselves, so they\n"
+"  no longer need downloading again.\n"
+"- New version numbers: 2.0.0, 2.0.1, 2.1.0... The updater now compares them\n"
+"  properly and never offers an older build.\n"
+"~~~\n"
 "1.06\n"
 "- OFFLINE LAUNCHER: if the RomM server can't be reached, romM2NX now opens\n"
 "  straight to your downloaded games so you can browse and launch them with no\n"
@@ -1480,23 +1481,17 @@ static const char* CHANGELOG =
 // Full-screen scrollable changelog overlay. full=1 shows the whole history;
 // full=0 (first launch of a new version) shows only the newest entry, up to the "~~~" marker.
 static void draw_changelog(int scroll,int full){
-    frame_begin(); topbar(full?"What's new":"What's new in this version");
-    float x=60, y=112, lh=30; int vis=(int)((g_h-48-112)/lh);
-    // collect the lines we'll show (stop at "~~~" when not full; always skip the marker itself)
-    char lines[80][200]; int total=0;
-    for(const char*p=CHANGELOG; *p && total<80; ){
-        const char*nl=strchr(p,'\n'); int len=nl?(int)(nl-p):(int)strlen(p);
-        int L=len<199?len:199; char buf[200]; memcpy(buf,p,L); buf[L]=0;
-        if(!strcmp(buf,"~~~")){ if(!full){ break; } }     // latest-only stops here; full skips the marker
-        else { copy_field(lines[total++],sizeof(lines[0]),buf); }
-        if(!nl) break; p=nl+1;
-    }
-    if(scroll>total-vis) scroll=total-vis; if(scroll<0) scroll=0;
-    for(int i=scroll;i<total && i<scroll+vis;i++){ text(&g_font,x,y,lines[i],g_w-120,TXT_R,TXT_G,TXT_B,1.0f); y+=lh; }
-    if(total>vis){ char sc[48]; snprintf(sc,sizeof(sc),"%d-%d of %d",scroll+1,(scroll+vis<total?scroll+vis:total),total);
-        text(&g_font,g_w-190,96,sc,180,DIM_R,DIM_G,DIM_B,1.0f); }
-    footer("Up/Down scroll   A or B close   L/R tabs");
-    frame_end();
+    static char lines[260][160]; int total=0;            // up to "~~~" for the newest version only; the marker itself is never shown
+    for(const char*p=CHANGELOG+strlen("romM2NX  -  what's new\n\n"); *p && total<260; ){
+        const char*nl=strchr(p,'\n'); int len=nl?(int)(nl-p):(int)strlen(p); char buf[160]; snprintf(buf,sizeof buf,"%.*s",len,p);
+        if(!strcmp(buf,"~~~")){ if(!full) break; copy_field(lines[total++],160,""); } else { if(full&&isdigit((unsigned char)buf[0])&&total&&lines[total-1][0]) copy_field(lines[total++],160,""); copy_field(lines[total++],160,buf); }
+        if(!nl) break; p=nl+1; }
+    float lh=27,top=92,h=g_h-48-top-14; int vis=(int)((h-24)/lh); if(scroll>total-vis) scroll=total-vis; if(scroll<0) scroll=0; g_cl_scroll=scroll;
+    frame_begin(); panel(28,top,g_w-56,h);
+    for(int i=scroll;i<total&&i<scroll+vis;i++){ const char*l=lines[i]; float y=top+34+(i-scroll)*lh;
+        if(isdigit((unsigned char)l[0])) text(&g_font,56,y+2,l,0,ACC); else if(l[0]=='-'){ pill(60,y-10,6,6,ACC); text(&g_mid,80,y,l+2,g_w-150,TXT); } else text(&g_mid,80,y,l+strspn(l," "),g_w-150,TXT); }
+    if(total>vis){ float th=h-24,bh=fmaxf(30,th*vis/total); pill(g_w-44,top+12,4,th,DIM_R,DIM_G,DIM_B,0.18f); pill(g_w-44,top+12+(th-bh)*scroll/(total-vis),4,bh,DIM_R,DIM_G,DIM_B,0.8f); }
+    topbar(full?"What's new":"What's new in this version"); footer(total>vis?"^/v Scroll|B Close|L/R Tabs":"B Close|L/R Tabs"); frame_end();
 }
 // Close the changelog overlay; on the auto first-launch show, remember this version so it won't reappear.
 static void changelog_dismiss(void){
@@ -1506,47 +1501,46 @@ static void changelog_dismiss(void){
 }
 static void draw_settings(int sel){
     frame_begin(); topbar(g_result[0]?g_result:"Settings");
-    const char* labels[NSET]={"Server setup","Missing downloads","Theme color","Emulator settings","Check for updates","Change logs"};
+    const char* labels[NSET]={"Server setup","Missing downloads","Look","Accent color","Emulator settings","Save backup","Check for updates","What's new"};
     char vals[NSET][256];
-    snprintf(vals[S_SERVERSETUP],256,"server, login, downloads, update channel   (A to open)");
-    snprintf(vals[S_MISSING],256, g_miss_scanned ? "%d missing across %d system(s)   (A to re-scan)"
-                                                  : "scan the library for games not yet downloaded   (A to scan)",
+    snprintf(vals[S_SERVERSETUP],256,"server, login, downloads, update channel");
+    snprintf(vals[S_MISSING],256, g_miss_scanned ? "%d missing across %d system(s)"
+                                                  : "scan the library for games not yet downloaded",
              g_miss_total, g_nmiss);
-    snprintf(vals[S_THEME],256,"%s   (Left/Right to change)",THEME_NAMES[g_theme]);
+    snprintf(vals[S_LOOK],256,"%s  -  %s",look()->name,look()->about);
+    snprintf(vals[S_THEME],256,"%s",g_accent<0?"Match the look":THEME_NAMES[g_accent]);
+    snprintf(vals[S_AUTOSAVE],256,"%s",g_autosave?"After playing  -  uploads that game's save the next time romM2NX opens":"By hand  -  from each game's Saves & states screen");
     { char el[256]; int o=snprintf(el,sizeof(el),"RetroArch");
       for(int i=0;i<g_ncust && o<200;i++) o+=snprintf(el+o,sizeof(el)-o,", %s",g_cust[i].name);
-      snprintf(vals[S_EMU],256,"%s   (A to open)",el); }
-    { const char*st = g_upd_state==2 ? "update available   (A to download)"
+      snprintf(vals[S_EMU],256,"%s",el); }
+    { const char*st = g_upd_state==2 ? "update available"
                     : g_upd_state==4 ? "downloading..."
-                    : g_upd_state==6 ? "downloaded   (A to restart)"
+                    : g_upd_state==6 ? "downloaded"
                     : g_upd_state==5 ? "updated - restart romM2NX"
-                    : "current: v" ROMM_VER "   (A to check)";
+                    : "current: v" ROMM_VER "";
       if(g_beta) snprintf(vals[S_UPDATE],256,"BETA channel  -  %s",st);
       else       snprintf(vals[S_UPDATE],256,"%s",st); }
-    snprintf(vals[S_CHANGELOG],256,"what's new this version   (A to view)");
+    snprintf(vals[S_CHANGELOG],256,"what's new this version");
     static const char* descs[NSET]={
         "Server address, login, download folder, connection test, and update channel.",
         "Scan every system for games on the server that aren't on your SD card yet, then queue them.",
-        "Accent color used throughout the app. Press Left/Right to change it.",
+        "The whole style of the app. Press Left/Right to try them; it changes right away.",
+        "The highlight color. 'Match the look' uses the color each look was designed with.",
         "Per-emulator setup: launch paths, folders, and which systems each one runs.",
+        "After playing: when you come back from a game started here, its save is sent to RomM if it changed. Nothing on the server is overwritten.",
         "Check GitHub for a newer release and install it in place, then restart.",
         "See what changed in this and past versions of romM2NX."};
     static const char* descs_beta = "You're on the BETA channel - updates include pre-release builds. Change it in Server setup.";
-    float y=96, rh=64;
+    float y=88, rh=SET_RH;
     for(int i=0;i<NSET;i++){
         float ry=settings_row(i,sel,y,rh,labels[i],vals[i]);
-        if(i==S_THEME){   // swatch strip for every theme colour, current one ringed
-            float sw=24, gap=8, tot=NTHEMES*(sw+gap)-gap, sx=g_w-50-tot, sy=ry+(rh-8-sw)*0.5f;
-            for(int t=0;t<NTHEMES;t++){ float x=sx+t*(sw+gap);
-                if(t==g_theme) rect(x-3,sy-3,sw+6,sw+6,(i==sel)?g_on[0]:TXT_R,(i==sel)?g_on[1]:TXT_G,(i==sel)?g_on[2]:TXT_B,1.0f);
-                rect(x,sy,sw,sw,THEMES[t][0],THEMES[t][1],THEMES[t][2],1.0f); }
-        }
+        if(i==S_LOOK||i==S_THEME){ int on=i==sel; float cx=g_w-60; if(on){ cx-=key_glyph(cx-24,ry+rh*0.5f-3,">"); cx-=6; }
+            if(i==S_LOOK){ for(int t=NLOOKS-1;t>=0;t--){ cx-=40; const Look*L=&LOOKS[t]; float ln[4]={L->acc[0],L->acc[1],L->acc[2],1}; if(t==g_look) rbox(cx-3,ry+12,38,34,fminf(L->rad,8)+2,on?g_on[0]:TXT_R,on?g_on[1]:TXT_G,on?g_on[2]:TXT_B,1,NULL,0); rbox(cx,ry+15,32,28,fminf(L->rad,8),L->bg0[0],L->bg0[1],L->bg0[2],1,ln,4); } }
+            else { for(int t=NTHEMES-1;t>=-1;t--){ cx-=24; const float*c=t<0?look()->acc:THEMES[t]; if(t==g_accent) pill(cx-3,ry+16,24,24,on?g_on[0]:TXT_R,on?g_on[1]:TXT_G,on?g_on[2]:TXT_B,1); pill(cx,ry+19,18,18,c[0],c[1],c[2],1); } }
+            if(on) key_glyph(cx-32,ry+rh*0.5f-3,"<"); }
     }
     hover_tip(sel, sel==S_UPDATE&&g_beta ? descs_beta : (sel>=0&&sel<NSET)?descs[sel]:"");
-    // footer with the app version in the bottom-left corner (and the channel when on beta)
-    rect(0,g_h-48,g_w,48,PANEL_R,PANEL_G,PANEL_B,1.0f);
-    text(&g_font,16,g_h-18, g_beta? "v" ROMM_VER " (beta)" : "v" ROMM_VER,160,DIM_R,DIM_G,DIM_B,1.0f);
-    text(&g_font,170,g_h-18,"L/R switch tab   Up/Down select   A edit   + exit",g_w-210,DIM_R,DIM_G,DIM_B,1.0f);
+    footer("A Select|</> Change|L/R Tabs|+ Exit"); text_r(&g_small,g_w-36,g_h-17.5f,g_beta?"v" ROMM_VER " (beta channel)":"v" ROMM_VER,DIM); draw_toast();
     frame_end();
 }
 // Settings > Server setup: server address, login, connection test, downloads, update channel.
@@ -1559,8 +1553,8 @@ static void draw_server_settings(int sel){
     snprintf(vals[SV_USER],256,"%s",g_user[0]?g_user:"(not set)");
     snprintf(vals[SV_PASS],256,"%s",g_pass[0]?"(set)":"(none)");
     snprintf(vals[SV_TEST],256,"%s",g_conn_result[0]?g_conn_result:"press A to check your server");
-    snprintf(vals[SV_DLDIR],256,"%s   (A to browse)",g_dl_base);
-    snprintf(vals[SV_BETA],256,"%s   (A to toggle)",g_beta?"On  -  includes pre-release builds":"Off  -  stable releases only");
+    snprintf(vals[SV_DLDIR],256,"%s",g_dl_base);
+    snprintf(vals[SV_BETA],256,"%s",g_beta?"On  -  includes pre-release builds":"Off  -  stable releases only");
     snprintf(vals[SV_CLEAR],256,"press A  (login splash returns on next launch)");
     static const char* descs[NSVSET]={
         "Address and port of your RomM server, e.g. 192.168.1.50:9024.",
@@ -1573,53 +1567,42 @@ static void draw_server_settings(int sel){
     float y=96, rh=64;
     for(int i=0;i<NSVSET;i++) settings_row(i,sel,y,rh,labels[i],vals[i]);
     hover_tip(500+sel, (sel>=0&&sel<NSVSET)?descs[sel]:"");
-    footer("Up/Down select   A edit   B back   L/R tabs");
+    footer("A Change|B Back|L/R Tabs");
     frame_end();
 }
 // Settings > Emulator settings: RetroArch, then each custom emulator, then "Add a new emulator".
 static void draw_emu_list(int sel){
     frame_begin(); topbar(g_result[0]?g_result:"Emulator settings");
     int n=nemu(); float y=96, rh=64;
-    for(int e=0;e<n;e++){ char v[256]; snprintf(v,sizeof(v),"%d system(s) assigned   (A to open)",csv_count(emu_consoles(e)));
+    for(int e=0;e<n;e++){ char v[256]; int ns=csv_count(emu_consoles(e)); if(e==0) copy_field(v,sizeof(v),"every system you haven't given to another emulator"); else snprintf(v,sizeof(v),"%d system%s assigned",ns,ns==1?"":"s");
         settings_row(e,sel,y,rh,emu_name(e),v); }
-    settings_row(n,sel,y,rh,"Add a new emulator", g_ncust<MAX_CUST?"type a name   (A)":"(limit reached)");
+    settings_row(n,sel,y,rh,"Add a new emulator", g_ncust<MAX_CUST?"type a name":"(limit reached)");
     char tip[160];
     if(sel==0) copy_field(tip,sizeof(tip),"RetroArch: multi-system. Launch path, folders, and assigned systems.");
     else if(sel==n) copy_field(tip,sizeof(tip),"Create a new emulator; it gets the same settings as the others (launch path, folders, consoles).");
     else if(sel>0&&sel<n) snprintf(tip,sizeof(tip),"%s: its launch path, folders, and which systems route to it.",emu_name(sel));
     else tip[0]=0;
     hover_tip(400+sel,tip);
-    footer("Up/Down select   A open   B back   L/R tabs");
+    footer("A Open|B Back|L/R Tabs");
     frame_end();
 }
-// Total rows on the RetroArch screen. Per-console save/state extension rows are hidden for now
-// (NRSET only); restore by returning NRSET + 2*csv_count(g_ra_consoles).
 static int ra_row_count(void){ return NRSET; }
 #define RA_VIS 9
 // Fill label/val for RetroArch row r (r>=NRSET is a per-console extension row).
 static void ra_row_text(int r,char*label,int ll,char*val,int vl){
     if(r<NRSET){
         static const char* fx[NRSET]={"RetroArch .nro path","Playlist folder",
-#if ROMM_SAVESYNC
-            "Saves folder","States folder",
-#endif
+            "Extra saves folder","Extra states folder",
             "Associated consoles","Rebuild playlists"};
         copy_field(label,ll,fx[r]);
         switch(r){
-          case R_NRO:      snprintf(val,vl,"%s   (A to browse)",g_ranro[0]?g_ranro:"(auto-detect)"); break;
-          case R_PLAYLIST: snprintf(val,vl,"%s   (A to browse)",g_ra_dir); break;
-#if ROMM_SAVESYNC
-          case R_SAVES:    snprintf(val,vl,"%s   (A to browse)",g_sav_dir); break;
-          case R_STATES:   snprintf(val,vl,"%s   (A to browse)",g_sta_dir); break;
-#endif
-          case R_CONSOLES: snprintf(val,vl,"%d assigned   (A to choose)",csv_count(g_ra_consoles)); break;
+          case R_NRO:      snprintf(val,vl,"%s",g_ranro[0]?g_ranro:"(auto-detect)"); break;
+          case R_PLAYLIST: snprintf(val,vl,"%s",g_ra_dir); break;
+          case R_SAVES:    snprintf(val,vl,"%s",g_sav_dir); break;
+          case R_STATES:   snprintf(val,vl,"%s",g_sta_dir); break;
+          case R_CONSOLES: snprintf(val,vl,"%d assigned",csv_count(g_ra_consoles)); break;
           case R_REBUILD:  snprintf(val,vl,"press A  (adds every downloaded game to RetroArch)"); break;
         }
-    } else {
-        int c=(r-NRSET)/2, kind=(r-NRSET)%2; char slug[64]=""; csv_nth(g_ra_consoles,c,slug,sizeof(slug));
-        char ext[16]; ra_console_ext(slug,kind,ext,sizeof(ext));
-        snprintf(label,ll,"%s  -  %s extension",slug,kind?"state":"save");
-        snprintf(val,vl,"%s   (A to edit)",ext[0]?ext:"(none)");
     }
 }
 // Description shown in the hover tooltip for RetroArch row r.
@@ -1628,18 +1611,12 @@ static void ra_row_desc(int r,char*out,int osz){
         static const char* d[NRSET]={
             "Full path to the RetroArch .nro. Leave unset to auto-detect the usual location.",
             "Folder where RetroArch keeps its playlist (.lpl) files.",
-#if ROMM_SAVESYNC
-            "Folder where RetroArch stores in-game saves.",
-            "Folder where RetroArch stores save states.",
-#endif
+            "Saves are found through RetroArch's own settings. This is one more place to look, if you keep some elsewhere.",
+            "States are found through RetroArch's own settings. This is one more place to look.",
             "Which systems launch through RetroArch. A opens the checklist.",
             "Rewrites RetroArch playlists so every downloaded game shows up."};
         copy_field(out,osz,d[r]);
-    } else {
-        int c=(r-NRSET)/2, kind=(r-NRSET)%2; char slug[64]=""; csv_nth(g_ra_consoles,c,slug,sizeof(slug));
-        snprintf(out,osz,"File extension RetroArch uses for %s %ss (added because %s is an associated console).",
-                 slug,kind?"save state":"save",slug);
-    }
+    } else out[0]=0;
 }
 static void draw_ra_settings(int sel){
     frame_begin(); topbar(g_result[0]?g_result:"RetroArch settings");
@@ -1654,7 +1631,7 @@ static void draw_ra_settings(int sel){
         (g_ra_scroll+RA_VIS<total?g_ra_scroll+RA_VIS:total),total);
         text(&g_font,g_w-160,86,sc,150,DIM_R,DIM_G,DIM_B,1.0f); }
     { char desc[192]=""; if(sel>=0&&sel<total) ra_row_desc(sel,desc,sizeof(desc)); hover_tip(100+sel,desc); }
-    footer("Up/Down select   A edit   B back   (rest a moment for a hint)");
+    footer("A Change|B Back");
     frame_end();
 }
 // Shared settings screen for SW2PS2 (emu 1) and PPSSPP (emu 2).
@@ -1664,62 +1641,33 @@ static void draw_emu_settings(int emu,int sel){
     topbar(g_result[0]?g_result:ttl);
     char l0[64]; snprintf(l0,sizeof(l0),"%s .nro path",emu_name(emu));
     const char* labels[NPSET]={l0,"Games / ISO folder",
-#if ROMM_SAVESYNC
-        "Saves folder","States folder",
-#endif
+        "Extra saves folder","Extra states folder",
         "Associated consoles",
-#if ROMM_SAVESYNC
-        "Save naming",
-#endif
         "Launch into"};
     const char*en=emu_name(emu);
-    char d0[96],d1[96],d2[96],d3[96],d4[96];
+    const char*nro=emu_nro(emu),*gm=emu_games(emu),*sv=emu_sav(emu),*st=emu_sta(emu); char d0[140],d1[140],d2[160],d3[160],d4[140];
     snprintf(d0,sizeof(d0),"Full path to the %s .nro that games launch through. A opens a file browser.",en);
     snprintf(d1,sizeof(d1),"Folder on the SD card where %s keeps its game ISOs.",en);
-    snprintf(d2,sizeof(d2),"Folder where %s stores in-game saves.",en);
-    snprintf(d3,sizeof(d3),"Folder where %s stores save states.",en);
+    int known=!!ci_find(en,"sw2")||ci_find(en,"ppsspp")||ci_find(en,"dolphin")||ci_find(en,"melon")||ci_find(nro,"sw2")||ci_find(nro,"ppsspp")||ci_find(nro,"dolphin")||ci_find(nro,"melon");
+    snprintf(d2,sizeof(d2),known?"romM2NX already knows where %s keeps saves. Only set this if you moved them.":"The folder where %s keeps its save files.",en);
+    snprintf(d3,sizeof(d3),known?"romM2NX already knows where %s keeps states. Only set this if you moved them.":"The folder where %s keeps its save states.",en);
     snprintf(d4,sizeof(d4),"Which systems launch through %s. A opens the checklist.",en);
     const char* d6="Boot straight into the game, or open the emulator's own menu with no game loaded.";
     const char* descs[NPSET]={d0,d1,
-#if ROMM_SAVESYNC
         d2,d3,
-#endif
         d4,
-#if ROMM_SAVESYNC
-        "How this emulator names save files. ROM filename for most; Game/disc ID for PPSSPP.",
-#endif
         d6};
     char vals[NPSET][256];
-    const char*nro=emu_nro(emu),*gm=emu_games(emu),*sv=emu_sav(emu),*st=emu_sta(emu);
-    snprintf(vals[P_NRO],256,"%s   (A to browse)",nro[0]?nro:"(not set)");
-    snprintf(vals[P_GAMES],256,"%s   (A to browse)",gm[0]?gm:"(not set)");
-#if ROMM_SAVESYNC
-    snprintf(vals[P_SAVES],256,"%s   (A to browse)",sv[0]?sv:"(not set)");
-    snprintf(vals[P_STATES],256,"%s   (A to browse)",st[0]?st:"(not set)");
-#endif
-    snprintf(vals[P_CONSOLES],256,"%d assigned   (A to choose)",csv_count(emu_consoles(emu)));
-#if ROMM_SAVESYNC
-    snprintf(vals[P_IDMODE],256,"%s   (A to toggle)",emu_idmode(emu)?"Game / disc ID (PPSSPP)":"ROM filename (default)");
-#endif
-    snprintf(vals[P_MENU],256,"%s   (A to toggle)",emu_menu(emu)?"Emulator menu":"The game");
+    snprintf(vals[P_NRO],256,"%s",nro[0]?nro:"(not set)");
+    snprintf(vals[P_GAMES],256,"%s",gm[0]?gm:"(not set)");
+    snprintf(vals[P_SAVES],256,"%s",sv[0]?sv:known?"automatic":"(not set)");
+    snprintf(vals[P_STATES],256,"%s",st[0]?st:known?"automatic":"(not set)");
+    snprintf(vals[P_CONSOLES],256,"%d assigned",csv_count(emu_consoles(emu)));
+    snprintf(vals[P_MENU],256,"%s",emu_menu(emu)?"Emulator menu":"The game");
     float y=96, rh=64;
     for(int i=0;i<NPSET;i++) settings_row(i,sel,y,rh,labels[i],vals[i]);
     hover_tip((emu==1?200:300)+sel, (sel>=0&&sel<NPSET)?descs[sel]:"");
-    footer("Up/Down select   A edit   B back   (rest a moment for a hint)");
-    frame_end();
-}
-
-static void dl_progress(const char*name,long done,long total){
-    frame_begin(); topbar("Downloading");
-    text(&g_big,60,170,name,g_w-120,TXT_R,TXT_G,TXT_B,1.0f);
-    float bx=60,by=230,bw=g_w-120,bh=36;
-    rect(bx,by,bw,bh, PANEL_R,PANEL_G,PANEL_B,1.0f);
-    float frac = (total>0)?((float)done/(float)total):0.0f; if(frac>1)frac=1;
-    rect(bx,by,bw*frac,bh, g_acc[0],g_acc[1],g_acc[2],1.0f);
-    char line[128];
-    if(total>0) snprintf(line,sizeof(line),"%ld / %ld KB  (%d%%)",done/1024,total/1024,(int)(frac*100));
-    else        snprintf(line,sizeof(line),"%ld KB",done/1024);
-    text(&g_font,60,by+bh+40,line,g_w-120,DIM_R,DIM_G,DIM_B,1.0f);
+    footer("A Change|B Back");
     frame_end();
 }
 
@@ -1943,237 +1891,12 @@ static void start_next(void){
     start_download(q.id,q.name,q.slug);
 }
 
-// ---- save / save-state upload ---------------------------------------------
-// Derive the content base name RetroArch uses for a game's saves: the ROM's
-// on-disk filename with its final extension stripped. Falls back to the title.
+// The ROM's on-disk filename without its final extension; falls back to the title.
 static void game_base(const Game*g,char*out,int osz){
     const char*src=g->path[0]?g->path:g->name;
     const char*slash=strrchr(src,'/'); const char*bs=strrchr(src,'\\'); if(bs>slash)slash=bs;
     copy_field(out,osz,slash?slash+1:src);
     char*dot=strrchr(out,'.'); if(dot&&dot!=out)*dot=0;
-}
-// ---- game-id extraction (emulators name saves by an id read from the ROM itself) ----
-// Implements the public SFO / ISO9660 / PS2 SYSTEM.CNF formats. .iso images only.
-static uint32_t rd_le32(const unsigned char*p){ return p[0]|(p[1]<<8)|(p[2]<<16)|((uint32_t)p[3]<<24); }
-static uint16_t rd_le16(const unsigned char*p){ return p[0]|(p[1]<<8); }
-static int sfo_get(const unsigned char*sfo,size_t len,const char*key,char*out,int n){
-    if(len<20 || memcmp(sfo,"\0PSF",4)) return -1;
-    uint32_t keys=rd_le32(sfo+8), data=rd_le32(sfo+12), count=rd_le32(sfo+16);
-    for(uint32_t i=0;i<count && 20+(size_t)i*16+16<=len;i++){ const unsigned char*e=sfo+20+i*16;
-        uint32_t ko=keys+rd_le16(e), dl=rd_le32(e+4), dof=data+rd_le32(e+12);
-        if(ko>=len || (uint64_t)dof+dl>len) continue;
-        if(strcmp((const char*)sfo+ko,key)) continue;
-        size_t l=(dl && sfo[dof+dl-1]==0)?dl-1:dl; if(l>=(size_t)n)l=n-1;
-        memcpy(out,sfo+dof,l); out[l]=0; return 0; }
-    return -1;
-}
-#define ISO_SECTOR 2048
-static int iso_read(FILE*f,uint64_t off,void*buf,size_t len){ if(fseek(f,(long)off,SEEK_SET)!=0)return -1; return fread(buf,1,len,f)==len?0:-1; }
-static int iso_find(FILE*f,uint32_t lba,uint32_t size,const char*name,uint32_t*olba,uint32_t*osize){
-    if(size==0||size>4u*1024*1024) return -1;
-    unsigned char*dir=malloc(size); if(!dir) return -1;
-    if(iso_read(f,(uint64_t)lba*ISO_SECTOR,dir,size)!=0){ free(dir); return -1; }
-    size_t nl=strlen(name); int rc=-1;
-    for(uint32_t p=0;p<size;){ unsigned rl=dir[p];
-        if(!rl){ p=(p/ISO_SECTOR+1)*ISO_SECTOR; continue; }
-        if(p+33>size || p+rl>size) break;
-        unsigned fl=dir[p+32]; const char*fn=(const char*)dir+p+33;
-        if(fl>=nl && !strncasecmp(fn,name,nl) && (fl==nl || fn[nl]==';')){ *olba=rd_le32(dir+p+2); *osize=rd_le32(dir+p+10); rc=0; break; }
-        p+=rl; }
-    free(dir); return rc;
-}
-static unsigned char* iso_read_file(FILE*f,const char*folder,const char*file,size_t*outlen,size_t maxn){
-    unsigned char pvd[ISO_SECTOR];
-    if(iso_read(f,16*ISO_SECTOR,pvd,ISO_SECTOR)!=0 || memcmp(pvd+1,"CD001",5)) return NULL;
-    uint32_t lba=rd_le32(pvd+156+2), size=rd_le32(pvd+156+10), l2,s2;
-    if(folder){ if(iso_find(f,lba,size,folder,&l2,&s2)!=0) return NULL; lba=l2; size=s2; }
-    uint32_t fl,fs; if(iso_find(f,lba,size,file,&fl,&fs)!=0) return NULL;
-    if(fs==0||fs>maxn) return NULL;
-    unsigned char*buf=malloc(fs); if(!buf) return NULL;
-    if(iso_read(f,(uint64_t)fl*ISO_SECTOR,buf,fs)!=0){ free(buf); return NULL; }
-    *outlen=fs; return buf;
-}
-static int psp_discid(const char*path,char*out,int n){               // "ULUS10041"
-    FILE*f=fopen(path,"rb"); if(!f) return -1;
-    size_t len; unsigned char*sfo=iso_read_file(f,"PSP_GAME","PARAM.SFO",&len,64*1024);
-    int rc=-1; if(sfo){ rc=sfo_get(sfo,len,"DISC_ID",out,n); free(sfo); }
-    fclose(f); return rc;
-}
-static int serial_from_cnf(const char*cnf,char*out,int n){           // "BOOT2 = cdrom0:\SLUS_205.52;1" -> "SLUS-20552"
-    const char*b=strstr(cnf,"BOOT"); if(!b) return -1;
-    const char*eol=b+strcspn(b,"\r\n"); const char*name=NULL;
-    for(const char*p=b;p<eol;p++) if(*p=='\\'||*p==':') name=p+1;
-    if(!name) return -1;
-    char letters[8]="",digits[16]=""; int nl=0,nd=0;
-    for(const char*p=name;p<eol&&*p!=';';p++){
-        if(isalpha((unsigned char)*p)&&nd==0&&nl<6) letters[nl++]=(char)toupper((unsigned char)*p);
-        else if(isdigit((unsigned char)*p)&&nd<10) digits[nd++]=*p; }
-    letters[nl]=0; digits[nd]=0; if(nl<3||nd<4) return -1;
-    snprintf(out,n,"%s-%s",letters,digits); return 0;
-}
-static int ps2_serial(const char*path,char*out,int n){
-    FILE*f=fopen(path,"rb"); if(!f) return -1;
-    size_t len; unsigned char*cnf=iso_read_file(f,NULL,"SYSTEM.CNF",&len,ISO_SECTOR*4);
-    int rc=-1; if(cnf){ char buf[ISO_SECTOR*4+1]; size_t c=len<sizeof(buf)-1?len:sizeof(buf)-1; memcpy(buf,cnf,c); buf[c]=0; rc=serial_from_cnf(buf,out,n); free(cnf); }
-    fclose(f); return rc;
-}
-// Recursively find a file whose name starts with `key` and ends with `ext`
-// (both case-insensitive) — for id-named saves like "ULUS10041_1.00_0.ppst".
-static int find_asset_id(const char*dir,const char*key,const char*ext,int depth,char*out,int osz){
-    size_t kl=strlen(key), el=strlen(ext); if(!kl) return 0;
-    DIR*d=opendir(dir); if(!d) return 0; struct dirent*de;
-    while((de=readdir(d))){ if(de->d_name[0]=='.') continue;
-        char full[768]; snprintf(full,sizeof(full),"%s/%s",dir,de->d_name);
-        struct stat st; if(stat(full,&st)!=0 || !S_ISREG(st.st_mode)) continue;
-        size_t L=strlen(de->d_name);
-        if(L>=kl && L>=el && strncasecmp(de->d_name,key,kl)==0 && strcasecmp(de->d_name+L-el,ext)==0){ copy_field(out,osz,full); closedir(d); return 1; } }
-    closedir(d);
-    if(depth>0){ DIR*d2=opendir(dir); if(!d2) return 0;
-        while((de=readdir(d2))){ if(de->d_name[0]=='.') continue;
-            char sub[768]; snprintf(sub,sizeof(sub),"%s/%s",dir,de->d_name);
-            struct stat st; if(stat(sub,&st)==0 && S_ISDIR(st.st_mode)){ if(find_asset_id(sub,key,ext,depth-1,out,osz)){ closedir(d2); return 1; } } }
-        closedir(d2); }
-    return 0;
-}
-
-// Recursively search dir (up to `depth` levels) for any file whose name matches
-// one of the targets, case-insensitively. Returns 1 and fills fullout on a hit.
-static int find_asset_rec(const char*dir,const char*const*targets,int ntarg,int depth,char*fullout,int osz){
-    DIR*d=opendir(dir); if(!d) return 0; struct dirent*de;
-    while((de=readdir(d))){ if(de->d_name[0]=='.') continue;
-        char full[768]; snprintf(full,sizeof(full),"%s/%s",dir,de->d_name);
-        struct stat st; if(stat(full,&st)!=0 || !S_ISREG(st.st_mode)) continue;
-        for(int t=0;t<ntarg;t++) if(strcasecmp(de->d_name,targets[t])==0){ copy_field(fullout,osz,full); closedir(d); return 1; } }
-    closedir(d);
-    if(depth>0){ DIR*d2=opendir(dir); if(!d2) return 0;
-        while((de=readdir(d2))){ if(de->d_name[0]=='.') continue;
-            char sub[768]; snprintf(sub,sizeof(sub),"%s/%s",dir,de->d_name);
-            struct stat st; if(stat(sub,&st)==0 && S_ISDIR(st.st_mode)){
-                if(find_asset_rec(sub,targets,ntarg,depth-1,fullout,osz)){ closedir(d2); return 1; } } }
-        closedir(d2);
-    }
-    return 0;
-}
-// Build the candidate filenames (<base><ext> and <fat-safe base><ext>) and search
-// dir down to 3 levels deep (handles RetroArch's "sort saves into folders").
-static int find_asset(const char*dir,const char*base,const char*const*exts,int nexts,char*fullout,int osz){
-    char b2[256]; copy_field(b2,sizeof(b2),base); fat_safe_name(b2);
-    const char*bases[2]={base,b2}; int nb=strcmp(base,b2)?2:1;
-    char targets[24][300]; const char*tp[24]; int nt=0;
-    for(int e=0;e<nexts && nt<24;e++) for(int bi=0;bi<nb && nt<24;bi++){
-        snprintf(targets[nt],sizeof(targets[nt]),"%s%s",bases[bi],exts[e]); tp[nt]=targets[nt]; nt++; }
-    return find_asset_rec(dir,tp,nt,3,fullout,osz);
-}
-// Find an .iso/.cso for this game to read its disc id / serial from: the emulator's
-// games folder (matched by name) first, then the folder romM2NX downloaded it to.
-static int find_emu_iso(const Game*g,int emu,char*out,int osz){
-    static const char*iso_exts[]={".iso",".cso"};
-    char base[256]; game_base(g,base,sizeof(base));
-    const char*gd=emu_games(emu);
-    if(gd[0] && find_asset(gd,base,iso_exts,2,out,osz)) return 1;
-    char rp[700]; if(game_local_path(g,rp,sizeof(rp))){ const char*dot=strrchr(rp,'.');
-        if(dot && (!strcasecmp(dot,".iso")||!strcasecmp(dot,".cso"))){ copy_field(out,osz,rp); return 1; } }
-    return 0;
-}
-#define UPLOAD_MAX (64L*1024*1024)
-static unsigned char* read_file_alloc(const char*path,long*outlen){
-    FILE*f=fopen(path,"rb"); if(!f) return NULL;
-    fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
-    if(sz<0 || sz>UPLOAD_MAX){ fclose(f); return NULL; }
-    unsigned char*buf=malloc(sz>0?(size_t)sz:1); if(!buf){ fclose(f); return NULL; }
-    long rd=(long)fread(buf,1,(size_t)sz,f); fclose(f);
-    if(rd!=sz){ free(buf); return NULL; }
-    *outlen=sz; return buf;
-}
-// kind: 0 = save (/api/saves, saveFile), 1 = state (/api/states, stateFile).
-// Finds the game's local save/state file (named per the emulator's naming mode) and uploads it.
-static void upload_asset(const Game*g,int kind){
-    if(g_host[0]==0 || g_user[0]==0){ toast("Set up your server and login first"); return; }
-    int emu=emu_for_game(g);                                 // route by associated console
-    const char*dir   = kind? emu_sta(emu) : emu_sav(emu);
-    const char*field = kind? "stateFile" : "saveFile";
-    const char*api   = kind? "states" : "saves";
-    if(!dir[0]){ char m[160]; snprintf(m,sizeof(m),"Set the %s %s folder in settings",emu_name(emu),kind?"states":"saves"); toast(m); return; }
-    char full[700]; int found=0; char keydesc[160];
-    if(emu_idmode(emu)==0){                       // filename mode: save is named after the ROM file (RetroArch, SW2*, Dolphin, melonDS)
-        char rom[700],base[256];
-        if(game_local_path(g,rom,sizeof(rom))){ const char*bn=strrchr(rom,'/'); bn=bn?bn+1:rom; copy_field(base,sizeof(base),bn); char*dot=strrchr(base,'.'); if(dot&&dot!=base)*dot=0; }
-        else game_base(g,base,sizeof(base));
-        char ext[16];
-        if(emu==0) ra_console_ext(g->slug,kind,ext,sizeof(ext));      // RetroArch per-console override
-        else copy_field(ext,sizeof(ext), kind?emu_stateext(emu):emu_saveext(emu));
-        if(!ext[0]) copy_field(ext,sizeof(ext), kind?".state":".srm");
-        if(!kind){ const char*se[1]={ext}; found=find_asset(dir,base,se,1,full,sizeof(full)); }
-        else {                                    // states: the extension plus common slot variants
-            char ex[12][24]; const char*sp[12]; int ne=0;
-            snprintf(ex[ne],sizeof(ex[0]),"%s",ext); sp[ne]=ex[ne]; ne++;
-            snprintf(ex[ne],sizeof(ex[0]),"%s.auto",ext); sp[ne]=ex[ne]; ne++;
-            for(int s=1;s<=9 && ne<12;s++){ snprintf(ex[ne],sizeof(ex[0]),"%s%d",ext,s); sp[ne]=ex[ne]; ne++; }
-            found=find_asset(dir,base,sp,ne,full,sizeof(full));
-        }
-        snprintf(keydesc,sizeof(keydesc),"\"%s\"%s",base,ext);
-    } else {                                      // disc-id mode: save is named by the game's internal id (PPSSPP)
-        char key[64]=""; const char*ext = kind? emu_stateext(emu):emu_saveext(emu);
-        if(!ext[0]) copy_field(ext,sizeof(ext), kind?".ppst":".bin");
-        char iso[700]; int haveiso=find_emu_iso(g,emu,iso,sizeof(iso));
-        if(haveiso){ psp_discid(iso,key,sizeof(key)); if(!key[0]) ps2_serial(iso,key,sizeof(key)); }   // PSP disc id, else PS2 serial
-        if(!key[0]){ char m[240]; snprintf(m,sizeof(m),"Couldn't read the %s game id - set its games/ISO folder in settings (.iso only)",emu_name(emu)); toast(m); logline("%s: id read failed for rom %d (iso=%d)",emu_name(emu),g->id,haveiso); return; }
-        found = find_asset_id(dir,key,ext,3,full,sizeof(full));
-        snprintf(keydesc,sizeof(keydesc),"%s*%s",key,ext);
-    }
-    if(!found){ char m[300]; snprintf(m,sizeof(m),"No local %s matching %s in %s",kind?"state":"save",keydesc,dir); toast(m); logline("%s",m); return; }
-    long len=0; unsigned char*buf=read_file_alloc(full,&len);
-    if(!buf){ toast("Couldn't read the local file (too big?)"); logline("upload: read failed %s",full); return; }
-    const char*fn=strrchr(full,'/'); fn=fn?fn+1:full;
-    // one frame of "please wait" so a slow Wi-Fi upload doesn't look like a freeze
-    frame_begin(); topbar(kind?"Uploading state...":"Uploading save...");
-    text(&g_big,60,170,fn,g_w-120,TXT_R,TXT_G,TXT_B,1.0f); footer("Sending to the RomM server..."); frame_end();
-    char auth[320]; make_auth(auth,sizeof(auth));
-    char apipath[160]; snprintf(apipath,sizeof(apipath),"/api/%s?rom_id=%d",api,g->id);
-    int code=http_post_file(g_host,g_port,apipath,auth,field,fn,buf,len,g_resp,sizeof(g_resp));
-    free(buf);
-    if(code==200||code==201){ char m[260]; snprintf(m,sizeof(m),"%s uploaded: %s (%.1f KB)",kind?"State":"Save",fn,len/1024.0); toast(m); logline("%s",m); }
-    else if(code==401||code==403){ toast("Upload rejected - check your login / permissions"); }
-    else { char m[160]; snprintf(m,sizeof(m),"Upload failed (HTTP %d) - see log.txt",code); toast(m); logline("upload failed HTTP %d",code); }
-}
-
-// ---- save / save-state DOWNLOAD + RetroArch launch -------------------------
-// GET a URL body straight to a local file. Returns bytes written, or -1.
-static long http_body_to_file(const char*path,const char*auth,const char*outpath){
-    int sock=http_open(g_host,g_port,path,auth); if(sock<0) return -1;
-    char hdr[8192]; int hlen=0,n; const char*body=NULL; int binhdr=0;
-    while(hlen<(int)sizeof(hdr)-1){ n=recv(sock,hdr+hlen,sizeof(hdr)-1-hlen,0); if(n<=0)break; hlen+=n; hdr[hlen]=0;
-        char*p=strstr(hdr,"\r\n\r\n"); if(p){ body=p+4; binhdr=hlen-(int)(body-hdr); break; } }
-    if(!body){ close(sock); return -1; }
-    char fl[96]; status_line(hdr,fl,sizeof(fl)); if(!strstr(fl," 200")){ logline("asset GET: %s",fl); close(sock); return -1; }
-    FILE*out=fopen(outpath,"wb"); if(!out){ logline("asset GET: cannot write %s",outpath); close(sock); return -1; }
-    long written=0; if(binhdr>0){ fwrite(body,1,binhdr,out); written+=binhdr; }
-    static char buf[65536]; while((n=recv(sock,buf,sizeof(buf),0))>0){ fwrite(buf,1,n,out); written+=n; }
-    fclose(out); close(sock); return written;
-}
-// List a game's saves/states and return the newest (by updated_at). 1 found, 0 none, -1 error.
-static int romm_latest_asset(const char*api,int rom_id,int*out_id,char*out_fname,int fnsz){
-    char auth[320]; make_auth(auth,sizeof(auth));
-    char path[96]; snprintf(path,sizeof(path),"/api/%s?rom_id=%d",api,rom_id);
-    int got=http_get(g_host,g_port,path,auth,g_resp,sizeof(g_resp)); if(got<=0) return -1;
-    if(!status_is_200(g_resp)) return -1;
-    char*body=strstr(g_resp,"\r\n\r\n"); body=body?body+4:g_resp;
-    cJSON*root=cJSON_Parse(body); if(!root) return -1;
-    cJSON*arr = cJSON_IsArray(root)?root:NULL;          // response may be a bare array, or wrapped
-    if(!arr) arr=cJSON_GetObjectItem(root,"items");
-    if(!cJSON_IsArray(arr)) arr=cJSON_GetObjectItem(root,"saves");
-    if(!cJSON_IsArray(arr)) arr=cJSON_GetObjectItem(root,"states");
-    if(!cJSON_IsArray(arr)){ cJSON_Delete(root); return -1; }
-    int n=cJSON_GetArraySize(arr); if(n<=0){ cJSON_Delete(root); return 0; }
-    int best=-1; const char*bestt="";
-    for(int i=0;i<n;i++){ cJSON*it=cJSON_GetArrayItem(arr,i);
-        cJSON*ju=cJSON_GetObjectItem(it,"updated_at"); const char*u=cJSON_IsString(ju)?ju->valuestring:"";
-        if(best<0 || strcmp(u,bestt)>=0){ best=i; bestt=u; } }         // ISO8601 sorts lexically
-    cJSON*it=cJSON_GetArrayItem(arr,best);
-    cJSON*jid=cJSON_GetObjectItem(it,"id"),*jfn=cJSON_GetObjectItem(it,"file_name");
-    *out_id = cJSON_IsNumber(jid)?jid->valueint:-1;
-    copy_field(out_fname,fnsz, cJSON_IsString(jfn)?jfn->valuestring:"");
-    cJSON_Delete(root); return (*out_id>=0)?1:0;
 }
 // Find this game's downloaded ROM on the SD card (downloads/<slug>/<base>.<ext>).
 // Scan one directory for a file whose basename (extension stripped) matches base or its fat-safe form.
@@ -2224,7 +1947,8 @@ static void inst_save(void){
     for(int i=0;i<g_ninst;i++) fprintf(f,"%d\t%s\t%s\t%s\n",g_inst[i].id,g_inst[i].slug,g_inst[i].name,g_inst[i].path);
     fclose(f);
 }
-static void inst_set(int id,const char*slug,const char*name,const char*path){   // record/update where this rom id landed
+static int g_inst_dirty=0;
+static void inst_set_ex(int id,const char*slug,const char*name,const char*path,int save){   // record/update where this rom id landed
     if(id<=0||!path||!path[0]) return;
     int i=0; for(;i<g_ninst;i++) if(g_inst[i].id==id) break;
     if(i==g_ninst){ if(g_ninst>=INST_MAX) return; g_ninst++; }
@@ -2232,8 +1956,12 @@ static void inst_set(int id,const char*slug,const char*name,const char*path){   
     copy_field(g_inst[i].slug,sizeof(g_inst[i].slug),slug?slug:"");
     copy_field(g_inst[i].name,sizeof(g_inst[i].name),name?name:"");
     copy_field(g_inst[i].path,sizeof(g_inst[i].path),path);
-    inst_save();
+    if(save) inst_save(); else g_inst_dirty=1;
 }
+static void inst_set(int id,const char*slug,const char*name,const char*path){ inst_set_ex(id,slug,name,path,1); }
+static void inst_drop_path(const char*path){             // a downloaded file was deleted
+    int w=0; for(int i=0;i<g_ninst;i++) if(strcasecmp(g_inst[i].path,path)) g_inst[w++]=g_inst[i]; if(w!=g_ninst){ g_ninst=w; inst_save(); } }
+static int installed_in(const char*slug){ int n=0; for(int i=0;i<g_ninst;i++) if(!strcasecmp(g_inst[i].slug,slug)) n++; return n; }
 static int inst_lookup(int id,char*out,int osz){         // 1 if we recorded a path for this id AND it still exists
     if(id<=0) return 0;
     for(int i=0;i<g_ninst;i++) if(g_inst[i].id==id){
@@ -2286,32 +2014,192 @@ static int game_local_path(const Game*g,char*out,int osz){
 // Mark every loaded game as installed-or-not by checking the download folder once.
 static void refresh_installed(void){
     char tmp[700];
-    for(int i=0;i<g_ngames;i++) g_games[i].installed = game_local_path(&g_games[i],tmp,sizeof(tmp)) ? 1 : 0;
+    for(int i=0;i<g_ngames;i++){ Game*g=&g_games[i]; g->installed = game_local_path(g,tmp,sizeof(tmp)) ? 1 : 0; char p2[8];
+        if(g->installed && !inst_lookup(g->id,p2,sizeof p2)) inst_set_ex(g->id,g->slug,g->name,tmp,0); }   // found by name: remember it, so it works offline too
+    if(g_inst_dirty){ g_inst_dirty=0; inst_save(); }
     rebuild_view();   // keep the view (and any "Installed" filter) consistent with install state
 }
-// Pull the newest save (kind 0) / state (kind 1) from the server into the local folder.
-static void download_asset(const Game*g,int kind){
-    if(g_host[0]==0 || g_user[0]==0){ toast("Set up your server and login first"); return; }
-    const char*api=kind?"states":"saves";
-    int emu=emu_for_game(g);                                 // route by associated console
-    const char*dir = kind? emu_sta(emu) : emu_sav(emu);
-    if(!dir[0]){ char m[160]; snprintf(m,sizeof(m),"Set the %s %s folder in settings",emu_name(emu),kind?"states":"saves"); toast(m); return; }
-    int sid; char sfn[160]; int r=romm_latest_asset(api,g->id,&sid,sfn,sizeof(sfn));
-    if(r==0){ char m[200]; snprintf(m,sizeof(m),"No %s on the server for this game",kind?"state":"save"); toast(m); return; }
-    if(r<0){ toast("Couldn't list server saves (login / permissions?)"); return; }
-    // Write it back under the exact name the server stored (the emulator-native name
-    // it was uploaded with), so it round-trips for RetroArch, SW2PS2 and PPSSPP alike.
-    const char*bn=strrchr(sfn,'/'); bn=bn?bn+1:sfn; if(!bn[0]) bn=kind?"state.bin":"save.bin";
-    char out[700]; mkdir(dir,0777); snprintf(out,sizeof(out),"%s/%s",dir,bn);
-    frame_begin(); topbar(kind?"Downloading state...":"Downloading save...");
-    text(&g_big,60,170,sfn,g_w-120,TXT_R,TXT_G,TXT_B,1.0f); footer("Fetching from the RomM server..."); frame_end();
-    char auth[320]; make_auth(auth,sizeof(auth));
-    char path[128]; snprintf(path,sizeof(path),"/api/%s/%d/content",api,sid);
-    long w=http_body_to_file(path,auth,out);
-    if(w>0){ char m[300]; snprintf(m,sizeof(m),"%s downloaded -> %s (%.1f KB)",kind?"State":"Save",bn,w/1024.0); toast(m); logline("%s -> %s",m,out); }
-    else { toast("Download failed - see log.txt"); logline("asset download failed for rom %d",g->id); }
+// ------------------------------------------------------------------ saves & states
+// The formats and folders live in sv_emu.c / sv_fmt.c. This is the per-game screen, the
+// transfers, and the optional "send it after I've played" check.
+typedef struct { int id,kind; char file[256],tag[48],slot[48],hash[40],dl[400],shot[400]; long size; long long when; GLuint tex; int tw,th,tried; } SvRemote;
+typedef struct { int kind; char path[700],name[300],thumb[720]; long size; long long when; } SvBak;
+#define SV_MAXR 200
+static SvGame   g_sg; static SvLocal g_sl[64]; static SvRemote g_sr[SV_MAXR]; static SvBak g_sb[64];
+static struct { char hash[33]; int done; GLuint tex; int tw,th,tried; } g_slx[64];
+static int g_nsl=0,g_nsr=0,g_nsb=0,g_stab=0,g_spane=0,g_ssel[3][2],g_sscr[3][2],g_sonline=0;
+static char g_sname[128],g_serr[120];
+static PadState*g_pad=NULL;
+static char g_sum[96]; static int g_sum_id=-1;
+
+static const char* ra_find_nro(void){
+    const char*cand[]={ g_ranro,"sdmc:/switch/RetroArch-Switch2/retroarch_switch2.nro","sdmc:/switch/retroarch/retroarch_switch2.nro","sdmc:/switch/retroarch/retroarch.nro","sdmc:/switch/retroarch.nro","sdmc:/retroarch/retroarch.nro","sdmc:/retroarch/retroarch_switch2.nro" };
+    static char hit[256]; for(size_t i=0;i<sizeof(cand)/sizeof(cand[0]);i++){ struct stat st; if(cand[i][0]&&stat(cand[i],&st)==0){ copy_field(hit,sizeof hit,cand[i]); return hit; } } return NULL;
 }
-// Chain-load the game's emulator (SW2PS2 for PS2 titles, else RetroArch) with its ROM.
+static void sv_for_game(const Game*g,SvGame*s){
+    memset(s,0,sizeof *s); int e=emu_for_game(g); s->rom_id=g->id; s->is_ra=e==0; copy_field(s->emu_name,sizeof s->emu_name,emu_name(e)); copy_field(s->slug,sizeof s->slug,g->slug);
+    const char*n=e?emu_nro(e):ra_find_nro(); copy_field(s->nro,sizeof s->nro,n?n:""); if(!game_local_path(g,s->rom,sizeof s->rom)) s->rom[0]=0;
+    char b[256]; if(g->fsname[0]) copy_field(b,sizeof b,g->fsname); else { game_base(g,b,sizeof b); strncat(b,".x",sizeof(b)-strlen(b)-1); } fat_safe_name(b); copy_field(s->fsname,sizeof s->fsname,b);
+    copy_field(s->user_sav,sizeof s->user_sav,emu_sav(e)); copy_field(s->user_sta,sizeof s->user_sta,emu_sta(e)); copy_field(s->user_games,sizeof s->user_games,emu_games(e)); sv_setup(s);
+}
+static void saves_summary(const Game*g,char*out,int osz){
+    int key=g->id*2+(g->installed?1:0); if(g_sum_id!=key){ static SvLocal l[64]; SvGame s; sv_for_game(g,&s); int n=sv_scan(&s,l,64),a=0,b=0; for(int i=0;i<n;i++){ if(l[i].kind==SV_STATE) b++; else if(l[i].label[0]!='?') a++; } g_sum_id=key;
+        if(s.profile==SP_NSWITCH) snprintf(g_sum,sizeof g_sum,"Not available for this system"); else if(!a&&!b) snprintf(g_sum,sizeof g_sum,"None on this console yet"); else snprintf(g_sum,sizeof g_sum,"%d save%s, %d state%s on this console",a,a==1?"":"s",b,b==1?"":"s"); }
+    copy_field(out,osz,g_sum);
+}
+static long long iso_time(const char*s){                 // "2026-12-23T20:15:01.123Z" -> seconds since 1970, UTC
+    int y,mo,d,h,mi,se; if(sscanf(s,"%d-%d-%dT%d:%d:%d",&y,&mo,&d,&h,&mi,&se)!=6) return 0; y-=mo<=2; long long era=y/400; unsigned yoe=(unsigned)(y-era*400),doy=(153*(mo+(mo>2?-3:9))+2)/5+d-1,doe=yoe*365+yoe/4-yoe/100+doy; return (era*146097+(long long)doe-719468)*86400+h*3600+mi*60+se;
+}
+static void fmt_when(long long t,char*o,int n){ o[0]=0; if(t<946684800) return; time_t a=(time_t)t,b=time(NULL); struct tm x,y; localtime_r(&a,&x); localtime_r(&b,&y); if(x.tm_year==y.tm_year&&x.tm_yday==y.tm_yday) strftime(o,n,"Today %H:%M",&x); else strftime(o,n,x.tm_year==y.tm_year?"%b %d, %H:%M":"%b %d %Y",&x); }
+static void sv_free_tex(void){ for(int i=0;i<64;i++) if(g_slx[i].tex) glDeleteTextures(1,&g_slx[i].tex); for(int i=0;i<g_nsr;i++) if(g_sr[i].tex) glDeleteTextures(1,&g_sr[i].tex); memset(g_slx,0,sizeof g_slx); }
+static int rcmp(const void*a,const void*b){ const SvRemote*x=a,*y=b; return x->when<y->when?1:x->when>y->when?-1:y->id-x->id; }
+static void js_str(cJSON*o,const char*k,char*out,int n){ cJSON*j=cJSON_GetObjectItem(o,k); copy_field(out,n,cJSON_IsString(j)?j->valuestring:""); }
+static void path_encode(const char*in,char*out,int n){ int o=0; for(;*in&&o<n-4;in++){ unsigned char c=*in; if(c<=32||c>126||c=='"'||c=='['||c==']'||c=='<'||c=='>'){ snprintf(out+o,4,"%%%02X",c); o+=3; } else out[o++]=c; } out[o]=0; }
+static int sv_list_remote(int rom,int kind){             // appends to g_sr; 1 ok, 0 failed (g_serr says why)
+    char auth[320],p[96]; make_auth(auth,sizeof auth); snprintf(p,sizeof p,"/api/%s?rom_id=%d",kind?"states":"saves",rom);
+    int got=http_get(g_host,g_port,p,auth,g_resp,sizeof g_resp); if(got<=0){ snprintf(g_serr,sizeof g_serr,"Can't reach the server"); return 0; }
+    const char*sp=strchr(g_resp,' '); int code=sp?atoi(sp+1):0; if(code!=200){ snprintf(g_serr,sizeof g_serr,code==401||code==403?"Your login isn't allowed to read saves (HTTP %d)":"The server answered with an error (HTTP %d)",code); logline("%s -> %d",p,code); return 0; }
+    char*b=strstr(g_resp,"\r\n\r\n"); b=b?b+4:g_resp; char*st=strpbrk(b,"[{"); cJSON*root=st?cJSON_Parse(st):NULL; cJSON*arr=root&&cJSON_IsObject(root)?cJSON_GetObjectItem(root,"items"):root,*it; if(!cJSON_IsArray(arr)){ cJSON_Delete(root); snprintf(g_serr,sizeof g_serr,"Couldn't read the server's list"); logline("%s: unreadable reply (%d bytes)",p,got); return 0; }
+    cJSON_ArrayForEach(it,arr){ if(g_nsr>=SV_MAXR) break; cJSON*jid=cJSON_GetObjectItem(it,"id"),*jm=cJSON_GetObjectItem(it,"missing_from_fs"),*js=cJSON_GetObjectItem(it,"file_size_bytes"),*sh=cJSON_GetObjectItem(it,"screenshot"); if(!cJSON_IsNumber(jid)||cJSON_IsTrue(jm)) continue;
+        SvRemote*r=&g_sr[g_nsr++]; memset(r,0,sizeof *r); r->id=jid->valueint; r->kind=kind; js_str(it,"file_name",r->file,sizeof r->file); js_str(it,"emulator",r->tag,sizeof r->tag); js_str(it,"slot",r->slot,sizeof r->slot); js_str(it,"content_hash",r->hash,sizeof r->hash);
+        if(kind&&!r->tag[0]) js_str(it,"core",r->tag,sizeof r->tag); char t[400]; js_str(it,"updated_at",t,sizeof t); r->when=iso_time(t); js_str(it,"download_path",t,sizeof t); path_encode(t,r->dl,sizeof r->dl); r->size=cJSON_IsNumber(js)?(long)js->valuedouble:0; if(cJSON_IsObject(sh)){ js_str(sh,"download_path",t,sizeof t); path_encode(t,r->shot,sizeof r->shot); } }
+    cJSON_Delete(root); return 1;
+}
+static void sv_scan_local(void){
+    for(int i=0;i<64;i++) if(g_slx[i].tex) glDeleteTextures(1,&g_slx[i].tex); memset(g_slx,0,sizeof g_slx); g_nsl=sv_scan(&g_sg,g_sl,64); g_sum_id=-1; g_nsb=0;
+    char d[300]; snprintf(d,sizeof d,"%s/%d",SV_BACKUP,g_sg.rom_id); DIR*dp=opendir(d); struct dirent*e; if(!dp) return;       // <time>_<s|t>_<name>
+    while((e=readdir(dp))&&g_nsb<64){ const char*n=e->d_name,*u=strchr(n,'_'); if(!u||(u[1]!='s'&&u[1]!='t')||u[2]!='_') continue; SvBak*b=&g_sb[g_nsb++]; memset(b,0,sizeof *b); b->kind=u[1]=='t'; snprintf(b->path,sizeof b->path,"%s/%s",d,n); copy_field(b->name,sizeof b->name,u+3); b->size=sv_file_size(b->path);
+        struct tm t; memset(&t,0,sizeof t); if(sscanf(n,"%4d%2d%2d-%2d%2d%2d",&t.tm_year,&t.tm_mon,&t.tm_mday,&t.tm_hour,&t.tm_min,&t.tm_sec)==6){ t.tm_year-=1900; t.tm_mon--; t.tm_isdst=-1; b->when=(long long)mktime(&t); } snprintf(b->thumb,sizeof b->thumb,"%s/%.*s_p_%s.png",d,(int)(u-n),n,u+3); }
+    closedir(dp); for(int i=1;i<g_nsb;i++) for(int j=i;j>0&&strcmp(g_sb[j].path,g_sb[j-1].path)>0;j--){ SvBak t=g_sb[j]; g_sb[j]=g_sb[j-1]; g_sb[j-1]=t; }     // newest first
+}
+static void sv_refresh_remote(void){
+    for(int i=0;i<g_nsr;i++) if(g_sr[i].tex) glDeleteTextures(1,&g_sr[i].tex); g_nsr=0; g_serr[0]=0; g_sonline=0; if(!g_host[0]||!g_user[0]){ snprintf(g_serr,sizeof g_serr,"Set up your server in Settings first"); return; }
+    if(sv_list_remote(g_sg.rom_id,0)&&sv_list_remote(g_sg.rom_id,1)) g_sonline=1; qsort(g_sr,g_nsr,sizeof g_sr[0],rcmp);
+}
+static void open_saves(const Game*g){
+    sv_free_tex(); g_nsr=g_nsl=0; copy_field(g_sname,sizeof g_sname,g->name); sv_for_game(g,&g_sg); sv_clean_tmp(); sv_scan_local(); g_stab=g_spane=0; memset(g_ssel,0,sizeof g_ssel); memset(g_sscr,0,sizeof g_sscr);
+    logline("saves: \"%s\" -> %s, data %s, id %s, rom %s",g->name,g_sg.tag,g_sg.dir[0],g_sg.id[0]?g_sg.id:"-",g_sg.rom[0]?g_sg.rom:"(not on SD)"); logline("saves: states in %s",g_sg.dir[1]); for(int i=0;i<g_nsl;i++) logline("  %s: %s (%ld bytes)",g_sl[i].label,g_sl[i].path,g_sl[i].size); if(g_sg.note[0]) logline("  note: %s",g_sg.note);
+    frame_begin(); copy_field(g_topicon,sizeof g_topicon,g->slug); topbar(g->name); const char*m="Checking the server..."; text(&g_font,g_w*0.5f-text_w(&g_font,m)*0.5f,g_h*0.5f,m,0,DIM); footer(""); frame_end();
+    sv_refresh_remote(); logline("saves: server has %d%s%s",g_nsr,g_serr[0]?" - ":"",g_serr); for(int i=0;i<g_nsl;i++) if(g_sl[i].kind==SV_STATE){ int any=0; for(int j=0;j<g_nsl;j++) if(g_sl[j].kind==SV_SAVE&&g_sl[j].label[0]!='?') any=1; for(int j=0;j<g_nsr;j++) if(!g_sr[j].kind) any=1; if(!any) g_stab=1; break; }
+}
+// Which list index the visible row v of a pane is, for the current tab. -1 = none.
+static int sv_nth(int pane,int v){ if(g_stab==2) return pane==0&&v>=0&&v<g_nsb?v:-1; int k=0,n=pane?g_nsr:g_nsl; for(int i=0;i<n;i++) if((pane?g_sr[i].kind:g_sl[i].kind)==g_stab&&k++==v) return i; return -1; }
+static int sv_count(int pane){ int n=0; while(sv_nth(pane,n)>=0) n++; return n; }
+static int same_hash(const char*h,int kind,int pane){ if(!h[0]) return 0; if(pane){ for(int i=0;i<g_nsr;i++) if(g_sr[i].kind==kind&&!strcasecmp(g_sr[i].hash,h)) return 1; } else for(int i=0;i<g_nsl;i++) if(g_sl[i].kind==kind&&g_slx[i].done&&!strcasecmp(g_slx[i].hash,h)) return 1; return 0; }
+static void sv_hash_one(int i){ char f[700],e[200]; g_slx[i].done=1; if(g_sl[i].label[0]=='?'||g_sl[i].size>(96L<<20)) return; if(sv_export(&g_sg,&g_sl[i],f,sizeof f,e,sizeof e)) sv_hash_file(f,g_slx[i].hash); else logline("saves: %s: %s",g_sl[i].label,e); }
+static GLuint tex_from_file(const char*p,int*w,int*h){ int c; unsigned char*px=stbi_load(p,w,h,&c,4); if(!px) return 0; GLuint t=make_tex(px,*w,*h,1); stbi_image_free(px); return t; }
+#define SVR_H 60.0f
+#define SVR_Y 178.0f
+static int sv_vis(void){ return 7; }
+static void sv_pane_box(int p,float*x,float*w){ *w=(g_w-56-16)/2.0f; *x=28+p*(*w+16); }
+static void nice_emu(const char*t,char*o,int n){ static const struct{const char*a,*b;} M[]={{"sw2ps2","SW2PS2"},{"sw2nes","SW2NES"},{"sw2snes","SW2SNES"},{"ppsspp","PPSSPP"},{"dolphin","Dolphin"},{"melonds","melonDS"},{"mgba","mGBA"},{"snes9x","Snes9x"},{"gambatte","Gambatte"},{"fceumm","FCEUmm"},{"genesis_plus_gx","Genesis Plus GX"},{"mupen64plus_next","Mupen64Plus"},{"pcsx_rearmed","PCSX ReARMed"},{"fbneo","FBNeo"},{"flycast","Flycast"}}; for(size_t i=0;i<sizeof M/sizeof*M;i++) if(!strcasecmp(t,M[i].a)){ copy_field(o,n,M[i].b); return; } copy_field(o,n,t[0]?t:"unknown emulator"); }
+// "State slot 3   Switch 2" from "Game [Switch 2].state3", "ULUS10041_1.00_0.ppst", "GALE01.s02", "Game.ml1" ...
+static void remote_state_label(const SvRemote*r,char*o,int n){
+    const char*f=r->file,*s=NULL,*x=strrchr(f,'.'); for(const char*q=f;(q=strstr(q,".state"));q++) s=q; char dev[60]="",sl[40]="Save state"; int sw2=!strncmp(r->tag,"sw2",3);
+    const char*br=strrchr(f,'['),*eb=br?strchr(br,']'):NULL; if(eb&&!isdigit((unsigned char)br[1])) snprintf(dev,sizeof dev,"   %.*s",(int)fmin(48,eb-br-1),br+1);
+    if(s){ if(!strcmp(s,".state.auto")) copy_field(sl,sizeof sl,"Auto state"); else if(!strcmp(s,".state99")&&sw2) copy_field(sl,sizeof sl,"Quick resume state"); else snprintf(sl,sizeof sl,"State slot %d",s[6]?atoi(s+6):sw2?1:0); }
+    else if(x&&!strcasecmp(x,".ppst")){ const char*e=br?br-1:x,*u=e; while(u>f&&isdigit((unsigned char)u[-1])) u--; if(u<e) snprintf(sl,sizeof sl,"State slot %d",atoi(u)+1); }
+    else if(x&&(x[1]=='s'||!strncmp(x,".ml",3))){ const char*d=x+1; while(*d&&!isdigit((unsigned char)*d)) d++; if(*d) snprintf(sl,sizeof sl,"State slot %d",atoi(d)); }
+    snprintf(o,n,"%s%s",sl,dev);
+}
+static void draw_saves(void){
+    static const char*TN[3]={"Game saves","Save states","Backups"}; frame_begin(); float x=28; char ln[260],a[40],b[40];
+    x+=key_glyph(x,110,"ZL")+10; for(int i=0;i<3;i++){ float w=text_w(&g_mid,TN[i])+36; if(i==g_stab){ sel_box(x,90,w,40); text(&g_mid,x+18,117.5f,TN[i],0,ONC); } else text(&g_mid,x+18,117.5f,TN[i],0,DIM); x+=w+6; } key_glyph(x+4,110,"ZR");
+    nice_emu(g_sg.tag,a,sizeof a); snprintf(ln,sizeof ln,"%s%s%s",a,g_sg.id[0]?"   ":"",g_sg.id); text_r(&g_small,g_w-36,117,ln,DIM);
+    for(int p=0;p<2;p++){ float px,pw; sv_pane_box(p,&px,&pw); panel(px,142,pw,SVR_Y-142+sv_vis()*SVR_H+8); const char*hd=g_stab==2?(p?"About backups":"Kept on this console"):(p?"On your RomM server":"On this console"); text(&g_small,px+18,167,hd,pw-36,ACC);
+        int n=sv_count(p),*sel=&g_ssel[g_stab][p],*sc=&g_sscr[g_stab][p]; if(*sel>n-1)*sel=n-1; if(*sel<0)*sel=0; if(*sel<*sc)*sc=*sel; if(*sel>=*sc+sv_vis())*sc=*sel-sv_vis()+1;
+        if(n>sv_vis()){ snprintf(ln,sizeof ln,"%d of %d",*sel+1,n); text_r(&g_small,px+pw-18,167,ln,DIM); }
+        if(!n){ const char*m=g_stab==2?(p?"Before anything here is replaced, romM2NX puts a copy of it in this list, so a wrong download can always be undone.\n\nThe last 20 are kept for each game. They're on the SD card in\nswitch/romm/backups":"Nothing has been replaced yet."):p?(g_sonline?(g_stab?"No save states for this game on the server yet.":"No saves for this game on the server yet."):g_serr):g_sg.note[0]?g_sg.note:(g_stab?"No save states found. Make one in the emulator and it will show up here.":"No save found. Save once inside the game and it will show up here.");
+            char w[8][200]; int k; wrap_text(&g_small,m,pw-60,w,8,&k); for(int i=0;i<k;i++) text(&g_small,px+30,228+i*27,w[i],pw-50,DIM); if(!p&&g_stab<2&&g_sg.dir[g_stab][0]){ text(&g_small,px+30,228+k*27+20,"Looked in:",0,DIM); char dw[3][200]; int q=0; const char*dd=g_sg.dir[g_stab]; if(!strncmp(dd,"sdmc:",5)) dd+=5; for(;*dd&&q<3;q++){ int L=0; while(dd[L]&&L<190){ char t[200]; snprintf(t,sizeof t,"%.*s",L+1,dd); if(text_w(&g_small,t)>pw-60) break; L++; } snprintf(dw[q],200,"%.*s",L,dd); dd+=L; text(&g_small,px+30,228+k*27+46+q*24,dw[q],0,TXT); } }
+            continue; }
+        for(int v=*sc;v<n&&v<*sc+sv_vis();v++){ int i=sv_nth(p,v),on=p==g_spane&&v==*sel; float y=SVR_Y+(v-*sc)*SVR_H; char lab[120],sub[200],sz[24],wh[40],em[48]; const char*bd=""; int bc=0; GLuint tx=0; int tw=0,th=0;
+            if(g_stab==2){ SvBak*k=&g_sb[i]; snprintf(lab,sizeof lab,"%s from %s",k->kind?"State":"Save",(fmt_when(k->when,wh,sizeof wh),wh[0]?wh:"earlier")); human_size(k->size,sz,sizeof sz); snprintf(sub,sizeof sub,"%s   %s",sz,k->name); }
+            else if(p==0){ SvLocal*l=&g_sl[i]; copy_field(lab,sizeof lab,l->label); human_size(l->size,sz,sizeof sz); fmt_when(l->mtime,wh,sizeof wh); nice_emu(l->tag,em,sizeof em); snprintf(sub,sizeof sub,"%s%s%s   %s%s",sz,wh[0]?"   ":"",wh,em,l->current?"":", another folder"); if(l->label[0]=='?'){ copy_field(lab,sizeof lab,l->label+2); copy_field(sub,sizeof sub,l->where); bd="Not matched"; bc=2; } else if(same_hash(g_slx[i].hash,g_stab,1)){ bd="On server"; bc=1; } else if(g_slx[i].done&&g_sonline&&g_slx[i].hash[0]) bd="Not uploaded"; tx=g_slx[i].tex; tw=g_slx[i].tw; th=g_slx[i].th; }
+            else { SvRemote*r=&g_sr[i]; human_size(r->size,sz,sizeof sz); fmt_when(r->when,wh,sizeof wh); nice_emu(r->tag,em,sizeof em); if(g_stab==0) snprintf(lab,sizeof lab,"%s",strstr(r->slot,"rtc")?"Clock data (rtc)":!r->slot[0]||!strcmp(r->slot,"autosave")?"Game save":r->slot); else remote_state_label(r,lab,sizeof lab);
+                snprintf(sub,sizeof sub,"%s%s%s   %s",wh,wh[0]?"   ":"",sz,em); if(same_hash(r->hash,g_stab,0)){ bd="Same as here"; bc=1; } else { int first=1; for(int j=0;j<i;j++) if(g_sr[j].kind==r->kind&&!strcmp(g_sr[j].slot,r->slot)) first=0; if(first&&g_stab==0) bd="Newest"; } tx=r->tex; tw=r->tw; th=r->th; }
+            if(on) sel_box(px+8,y,pw-16,SVR_H-5); else if(p!=g_spane&&v==*sel&&n>1) rbox(px+8,y,pw-16,SVR_H-5,look()->rad,TXT_R,TXT_G,TXT_B,0.05f,NULL,0); float tx0=px+22; if(tx){ draw_fill(px+16,y+6,72,43,4,tx,tw,th); tx0=px+100; } float right=px+pw-20;
+            if(bd[0]){ float w=text_w(&g_small,bd)+20; if(bc==1) pill(right-w,y+14,w,27,GOOD); else if(bc==2) pill(right-w,y+14,w,27,WARN); else pill(right-w,y+14,w,27,on?g_on[0]:DIM_R,on?g_on[1]:DIM_G,on?g_on[2]:DIM_B,0.18f); if(bc) text(&g_small,right-w+10,y+33.5f,bd,0,1,1,1,1); else if(on) text(&g_small,right-w+10,y+33.5f,bd,0,ONC); else text(&g_small,right-w+10,y+33.5f,bd,0,TXT); right-=w+12; }
+            if(on){ text(&g_mid,tx0,y+25,lab,right-tx0,ONC); text(&g_small,tx0,y+46,sub,right-tx0,g_on[0],g_on[1],g_on[2],0.82f); } else { text(&g_mid,tx0,y+25,lab,right-tx0,TXT); text(&g_small,tx0,y+46,sub,right-tx0,DIM); } } }
+    int i=sv_nth(g_spane,g_ssel[g_stab][g_spane]); ln[0]=0; if(i>=0&&g_stab<2){ if(g_spane==0) snprintf(ln,sizeof ln,"%s",g_sl[i].label[0]=='?'?"This save isn't tagged with this game's id. Only upload it if you're sure it belongs to this game.":g_sl[i].where); else snprintf(ln,sizeof ln,"%s",g_sr[i].file); } if(!ln[0]) snprintf(ln,sizeof ln,"%s",g_sg.note); if(!g_toast[0]||now_sec()>=g_toast_until) text(&g_small,36,g_h-48-16,ln,g_w-72,DIM);
+    copy_field(g_topicon,sizeof g_topicon,g_sg.slug); topbar(g_sname); (void)b;
+    footer(g_stab==2?"A Restore this backup|ZL/ZR Switch list|B Back":g_spane==0?"A Upload to RomM|> Server list|ZL/ZR Switch list|Y Refresh|B Back":"A Download to this console|< Console list|ZL/ZR Switch list|Y Refresh|B Back"); draw_toast(); frame_end();
+}
+// Background work for the visible rows, one item per frame so the screen never stalls for long.
+static void sv_idle(void){
+    if(g_stab==2) return; for(int v=0;v<sv_vis();v++){ int i=sv_nth(0,g_sscr[g_stab][0]+v); if(i<0) break; if(!g_slx[i].done){ sv_hash_one(i); return; } if(!g_slx[i].tried){ g_slx[i].tried=1; if(g_sl[i].thumb[0]) g_slx[i].tex=tex_from_file(g_sl[i].thumb,&g_slx[i].tw,&g_slx[i].th); return; } }
+    if(g_sonline) for(int v=0;v<sv_vis();v++){ int i=sv_nth(1,g_sscr[g_stab][1]+v); if(i<0) break; SvRemote*r=&g_sr[i]; if(!r->tried){ r->tried=1; if(r->shot[0]){ char t[300]; snprintf(t,sizeof t,"%s/shot",SV_TMP); mkdir(SV_TMP,0777); if(http_get_file(r->shot,t,0,NULL)>0) r->tex=tex_from_file(t,&r->tw,&r->th); return; } } }
+}
+
+// ---- dialogs and transfers ----
+static int confirm(const char*title,const char*const*lines,int n,const char*warn,const char*yes){      // blocks; 1 = A
+    char w[4][200]; int k=0; if(warn&&warn[0]) wrap_text(&g_small,warn,660,w,4,&k); float H=150+n*30+(k?k*25+18:0),x,y; padUpdate(g_pad);
+    while(appletMainLoop()){ padUpdate(g_pad); u64 b=padGetButtonsDown(g_pad); if(b&HidNpadButton_A) return 1; if(b&HidNpadButton_B) return 0;
+        dialog_begin(740,H,title,&x,&y); for(int i=0;i<n;i++) text(&g_small,x+30,y+88+i*30,lines[i],680,DIM); float yy=y+88+n*30+4; for(int i=0;i<k;i++) text(&g_small,x+30,yy+i*25,w[i],680,WARN);
+        float bx=x+30,by=y+H-34; bx+=key_glyph(bx,by,"A")+8; text(&g_mid,bx,by+7,yes,0,ACC); bx+=text_w(&g_mid,yes)+34; bx+=key_glyph(bx,by,"B")+8; text(&g_mid,bx,by+7,"Cancel",0,DIM); frame_end(); }
+    return 0;
+}
+static char g_xt[80],g_xn[256]; static double g_xnext=0;
+static int xfer_cb(double done,double total){
+    if(now_sec()<g_xnext&&done<total) return 1; g_xnext=now_sec()+0.05; if(!appletMainLoop()) return 0; padUpdate(g_pad); if(padGetButtonsDown(g_pad)&HidNpadButton_B) return 0;
+    float x,y; dialog_begin(740,200,g_xt,&x,&y); text(&g_small,x+30,y+84,g_xn,680,DIM); bar_progress(x+30,y+106,680,14,total>0?done/total:0); char a[24],b[24],s[80]; human_size((long)done,a,sizeof a); human_size((long)total,b,sizeof b); snprintf(s,sizeof s,total>0?"%s of %s":"%s",a,b); text(&g_small,x+30,y+162,s,300,DIM); float k=x+600; k+=key_glyph(k,y+156,"B")+8; text(&g_small,k,y+162,"Cancel",0,DIM); frame_end(); return 1;
+}
+static void http_reason(int code,char*o,int n){ if(code==-2) snprintf(o,n,"Cancelled"); else if(code==-3) snprintf(o,n,"Couldn't read the file from the SD card"); else if(code<0) snprintf(o,n,"Lost the connection to the server"); else if(code==401||code==403) snprintf(o,n,"Your RomM login isn't allowed to upload (HTTP %d)",code); else if(code==413) snprintf(o,n,"The server says the file is too big (HTTP 413)"); else if(code==404) snprintf(o,n,"The server no longer has this game (HTTP 404)"); else snprintf(o,n,"The server refused it (HTTP %d) - see log.txt",code); }
+// Uploads one local item. quiet = no dialogs. 1 uploaded, 2 the server already had it, 0 failed (why).
+static int sv_send(SvGame*s,const SvLocal*l,int quiet,char*why,int wsz){
+    char f[700],h[33]="",e1[800],e2[200],e3[64],p[1500]; why[0]=0; if(!sv_export(s,l,f,sizeof f,why,wsz)) return 0; sv_hash_file(f,h); if(same_hash(h,l->kind,1)) return 2;
+    url_encode(l->tag,e2,sizeof e2); url_encode(l->slot,e3,sizeof e3); if(l->kind==SV_SAVE) snprintf(p,sizeof p,"/api/saves?rom_id=%d&emulator=%s&slot=%s",s->rom_id,e2,e3); else snprintf(p,sizeof p,"/api/states?rom_id=%d&emulator=%s",s->rom_id,e2); (void)e1;
+    char shot[300]=""; if(l->kind==SV_STATE&&l->thumb[0]){ const char*x=strrchr(l->thumb,'.'); snprintf(shot,sizeof shot,"%s%s",l->upname,x?x:".png"); }
+    snprintf(g_xt,sizeof g_xt,l->kind?"Uploading state":"Uploading save"); copy_field(g_xn,sizeof g_xn,l->upname); g_xnext=0;
+    int c=http_post_files(p,l->kind?"stateFile":"saveFile",l->upname,f,"screenshotFile",shot,shot[0]?l->thumb:NULL,quiet?NULL:xfer_cb); if(c==200||c==201){ logline("uploaded %s (%s) to rom %d",l->upname,l->tag,s->rom_id); return 1; }
+    http_reason(c,why,wsz); logline("upload of %s failed: %s",l->upname,why); return 0;
+}
+static void sv_do_upload(int i){
+    SvLocal*l=&g_sl[i]; char why[200],m[260],l1[200],l2[200],sz[24],wh[40]; if(!g_sonline){ toast(g_serr[0]?g_serr:"The server isn't reachable"); return; } human_size(l->size,sz,sizeof sz); fmt_when(l->mtime,wh,sizeof wh);
+    if(l->label[0]=='?'){ snprintf(l1,sizeof l1,"%s",l->label+2); snprintf(l2,sizeof l2,"To: %s",g_sname); const char*L[2]={l1,l2}; if(!confirm("Upload this save?",L,2,"It isn't tagged with this game's id. If it belongs to another game, it will be filed under the wrong one.","Upload")) return; }
+    if(l->kind==SV_STATE) for(int j=0;j<g_nsr;j++) if(g_sr[j].kind==SV_STATE&&!strcmp(g_sr[j].file,l->upname)&&(!g_slx[i].hash[0]||strcasecmp(g_sr[j].hash,g_slx[i].hash))){ char w2[40]; fmt_when(g_sr[j].when,w2,sizeof w2); snprintf(l1,sizeof l1,"This console:  %s   %s   %s",l->label,sz,wh); snprintf(l2,sizeof l2,"Server:  uploaded %s",w2); const char*L[2]={l1,l2}; if(!confirm("Replace the state on the server?",L,2,"RomM keeps one copy per slot for this console, so the older one will be gone.","Replace it")) return; break; }
+    int r=sv_send(&g_sg,l,0,why,sizeof why); if(r==1){ sv_refresh_remote(); snprintf(m,sizeof m,"%s uploaded",l->label[0]=='?'?l->label+2:l->label); toast(m); } else if(r==2) toast("The server already has this exact file"); else toast(why);
+}
+static int has_autostate(void){ for(int i=0;i<g_nsl;i++) if(g_sl[i].kind==SV_STATE&&g_sl[i].current&&(strstr(g_sl[i].label,"Auto")||strstr(g_sl[i].label,"Quick"))) return 1; return 0; }
+// Shows what is about to be replaced. file: what it's called, when/size: the incoming copy.
+static int sv_ask_replace(int kind,const char*file,const char*tag,long size,long long when,const char*from){
+    char dst[700],why[256],l1[220],l2[260],a[24],b[24],w1[40],w2[40],warn[420]=""; int r=sv_target(&g_sg,kind,file,tag,dst,sizeof dst,why,sizeof why); if(!r){ toast(why); logline("restore refused: %s",why); return 0; } int hit=-1; for(int i=0;i<g_nsl&&hit<0;i++) if(g_sl[i].kind==kind&&!strcasecmp(g_sl[i].path,dst)&&g_sl[i].label[0]!='?') hit=i;
+    human_size(size,a,sizeof a); fmt_when(when,w1,sizeof w1); snprintf(l1,sizeof l1,"%s:  %s   %s",from,w1,a); if(hit>=0){ human_size(g_sl[hit].size,b,sizeof b); fmt_when(g_sl[hit].mtime,w2,sizeof w2); snprintf(l2,sizeof l2,"This console:  %s   %s   (backed up first)",w2,b); } else snprintf(l2,sizeof l2,"This console:  nothing there yet"); char l3[260]; snprintf(l3,sizeof l3,"Goes to:  %s",dst+(strncmp(dst,"sdmc:",5)?0:5));
+    if(r==2) snprintf(warn,sizeof warn,"%s",why); else if(kind==SV_SAVE&&hit>=0&&!g_sl[hit].key[0]&&size>0&&g_sl[hit].size>0&&size!=g_sl[hit].size&&g_sg.profile!=SP_MELONDS) snprintf(warn,sizeof warn,"The two saves are different sizes, so this one may come from another emulator.");
+    if(kind==SV_SAVE&&has_autostate()){ size_t L=strlen(warn); snprintf(warn+L,sizeof(warn)-L,"%sThis game also has an auto state here. If the emulator resumes from it, reset the game to see this save.",L?" ":""); }
+    const char*L[3]={l1,l2,l3}; return confirm(kind?"Put this state on the console?":"Put this save on the console?",L,3,warn,hit>=0?"Replace it":"Download"); }
+static void sv_do_download(int i){
+    SvRemote r=g_sr[i]; char p[500],t[300],msg[400]; if(!sv_ask_replace(r.kind,r.file,r.tag,r.size,r.when,"Server")) return; mkdir(BASE_DIR,0777); mkdir(SV_TMP,0777); snprintf(t,sizeof t,"%s/download.bin",SV_TMP);
+    snprintf(g_xt,sizeof g_xt,r.kind?"Downloading state":"Downloading save"); copy_field(g_xn,sizeof g_xn,r.file); g_xnext=0; snprintf(p,sizeof p,"/api/%s/%d/content",r.kind?"states":"saves",r.id); long n=http_get_file(p,t,r.size,xfer_cb); if(n<-2&&r.dl[0]){ g_xnext=0; n=http_get_file(r.dl,t,r.size,xfer_cb); }      // older servers only have the file's own path
+    if(n==-2){ toast("Cancelled. Nothing was changed."); return; } if(n<=0){ toast(n<-2?"The server couldn't send that file. Nothing was changed.":"The download broke off. Nothing was changed."); return; }
+    char dst[700],why[256]; sv_target(&g_sg,r.kind,r.file,r.tag,dst,sizeof dst,why,sizeof why); int ok=sv_restore(&g_sg,r.kind,r.file,r.tag,t,msg,sizeof msg); logline("restore %s: %s",r.file,msg); if(ok&&r.kind==SV_STATE){ char th[720]; sv_thumb_target(&g_sg,dst,th,sizeof th); if(th[0]){ remove(th); if(r.shot[0]) http_get_file(r.shot,th,0,NULL); } }
+    remove(t); sv_scan_local(); toast(msg);
+}
+static void sv_do_backup(int i){ SvBak b=g_sb[i]; char msg[400],t[300]; if(!sv_ask_replace(b.kind,b.name,g_sg.tag,b.size,b.when,"Backup")) return; mkdir(SV_TMP,0777); snprintf(t,sizeof t,"%s/restore.bin",SV_TMP); if(!sv_copy_file(b.path,t)){ toast("Couldn't read the backup"); return; }    // work on a copy: making room for a new backup may drop this one
+    int ok=sv_restore(&g_sg,b.kind,b.name,g_sg.tag,t,msg,sizeof msg); (void)ok; logline("restore backup %s: %s",b.name,msg); remove(t); sv_scan_local(); toast(msg); }
+static int saves_input(u64 k){                           // returns 0 when the user leaves
+    if(k&HidNpadButton_B){ sv_free_tex(); g_nsr=0; return 0; }
+    if(g_tap){ float x=28+34; if(g_tapy>=86&&g_tapy<134){ static const char*TN[3]={"Game saves","Save states","Backups"}; for(int i=0;i<3;i++){ float w=text_w(&g_mid,TN[i])+36; if(g_tapx>=x&&g_tapx<x+w) g_stab=i; x+=w+6; } g_tap=0; }
+        else for(int p=0;p<2;p++){ float px,pw; sv_pane_box(p,&px,&pw); if(g_tapx>=px&&g_tapx<px+pw&&g_tapy>=SVR_Y&&g_tapy<SVR_Y+sv_vis()*SVR_H){ int v=g_sscr[g_stab][p]+(int)((g_tapy-SVR_Y)/SVR_H); if(sv_nth(p,v)>=0){ if(g_spane==p&&g_ssel[g_stab][p]==v) k|=HidNpadButton_A; g_spane=p; g_ssel[g_stab][p]=v; } g_tap=0; } } }
+    if(k&HidNpadButton_ZR) g_stab=(g_stab+1)%3; if(k&HidNpadButton_ZL) g_stab=(g_stab+2)%3; if(g_stab==2) g_spane=0;
+    if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)) g_spane=0; if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)&&g_stab<2) g_spane=1;
+    int n=sv_count(g_spane),*s=&g_ssel[g_stab][g_spane]; if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)&&*s<n-1) (*s)++; if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)&&*s>0) (*s)--; { int d=consume_drag(SVR_H); *s-=d; if(*s>n-1)*s=n-1; if(*s<0)*s=0; }
+    if(k&HidNpadButton_Y){ sv_scan_local(); sv_refresh_remote(); toast(g_sonline?"Refreshed":g_serr); }
+    if(k&HidNpadButton_A){ int i=sv_nth(g_spane,*s); if(i>=0){ g_under=draw_saves; if(g_stab==2) sv_do_backup(i); else if(g_spane==0) sv_do_upload(i); else sv_do_download(i); g_under=NULL; g_toast_until=now_sec()+6; } }
+    return 1;
+}
+
+// ---- after playing: send the save of the game that was last started from here ----
+#define LAST_PATH "sdmc:/switch/romm/lastgame.txt"
+static void last_game_write(const Game*g){ if(!g_autosave){ remove(LAST_PATH); return; } FILE*f=fopen(LAST_PATH,"w"); if(!f) return; fprintf(f,"%d\t%s\t%s\t%s\n",g->id,g->slug,g->name,g->fsname); static SvLocal l[64]; SvGame s; sv_for_game(g,&s); int n=sv_scan(&s,l,64); for(int i=0;i<n;i++) if(l[i].kind==SV_SAVE&&l[i].current&&l[i].label[0]!='?'){ char p[700],e[200],h[33]; if(sv_export(&s,&l[i],p,sizeof p,e,sizeof e)&&sv_hash_file(p,h)) fprintf(f,"%s\n",h); } fclose(f); }
+static void last_game_check(void){                       // at start-up; only ever adds a version on the server
+    if(!g_autosave) return; FILE*f=fopen(LAST_PATH,"r"); if(!f) return; char ln[700],was[32][33]; int nw=0; static Game g; memset(&g,0,sizeof g); if(fgets(ln,sizeof ln,f)){ ln[strcspn(ln,"\r\n")]=0; char*a=strchr(ln,'\t'),*b=a?strchr(a+1,'\t'):NULL,*c=b?strchr(b+1,'\t'):NULL; if(c){ *a=*b=*c=0; g.id=atoi(ln); copy_field(g.slug,sizeof g.slug,a+1); copy_field(g.name,sizeof g.name,b+1); copy_field(g.fsname,sizeof g.fsname,c+1); } } while(nw<32&&fgets(ln,sizeof ln,f)){ ln[strcspn(ln,"\r\n")]=0; copy_field(was[nw++],33,ln); } fclose(f); if(g.id<=0){ remove(LAST_PATH); return; }
+    static SvLocal l[64]; SvGame s; sv_for_game(&g,&s); int n=sv_scan(&s,l,64),sent=0,bad=0; char why[200]=""; for(int i=0;i<n;i++){ if(l[i].kind!=SV_SAVE||!l[i].current||l[i].label[0]=='?') continue; char p[700],h[33]; if(!sv_export(&s,&l[i],p,sizeof p,why,sizeof why)||!sv_hash_file(p,h)){ bad=1; continue; } int same=0; for(int j=0;j<nw;j++) if(!strcmp(was[j],h)) same=1; if(same) continue;
+        if(!sent&&!bad){ g_sg=s; frame_begin(); topbar(""); snprintf(ln,sizeof ln,"Backing up your %.80s save to RomM...",g.name); text(&g_font,g_w*0.5f-text_w(&g_font,ln)*0.5f,g_h*0.5f,ln,0,TXT); frame_end(); g_nsr=0; if(!sv_list_remote(g.id,0)){ copy_field(why,sizeof why,g_serr); bad=1; break; } } int r=sv_send(&s,&l[i],1,why,sizeof why); if(r) sent++; else bad=1; }
+    g_nsr=0; if(bad){ snprintf(ln,sizeof ln,"Couldn't back up your %.60s save: %s",g.name,why); toast(ln); logline("%s",ln); return; }      // keep the note, so it tries again next time
+    remove(LAST_PATH); if(sent){ snprintf(ln,sizeof ln,"Your %.80s save is backed up to RomM",g.name); toast(ln); logline("%s",ln); }
+}
+
+// Chain-load the game's emulator with its ROM.
 static void launch_game(const Game*g){
     char rom[700]; if(!game_local_path(g,rom,sizeof(rom))){ toast("Download the game first"); return; }
     if(!envHasNextLoad()){ toast("Can't chain-load here - launch from hbmenu"); return; }
@@ -2322,13 +2210,7 @@ static void launch_game(const Game*g){
         if(e[0]){ struct stat st; if(stat(e,&st)==0) nro=e; }
         if(!nro){ char m[120]; snprintf(m,sizeof(m),"Set the %s .nro in settings",emu_name(emu)); toast(m); return; }
     } else {                                        // RetroArch: configured path, else auto-detect
-        const char*cand[]={ g_ranro,
-            "sdmc:/switch/RetroArch-Switch2/retroarch_switch2.nro",
-            "sdmc:/switch/retroarch/retroarch_switch2.nro",
-            "sdmc:/switch/retroarch/retroarch.nro",
-            "sdmc:/switch/retroarch.nro",
-            "sdmc:/retroarch/retroarch.nro" };
-        for(size_t i=0;i<sizeof(cand)/sizeof(cand[0]);i++){ if(!cand[i][0]) continue; struct stat st; if(stat(cand[i],&st)==0){ nro=cand[i]; break; } }
+        nro=ra_find_nro();
         if(!nro){ toast("RetroArch .nro not found - set it in settings"); return; }
     }
     // Boot straight into the game: argv[0] = emulator .nro (so its resources resolve),
@@ -2345,24 +2227,15 @@ static void launch_game(const Game*g){
     else if(is_ra){
         // RetroArch "cores" are whole NROs with one core statically linked; the frontend NRO is
         // only a launcher. Chain-load the core NRO itself, picked from the ROM's platform folder.
-        static const struct { const char *sys, *core; } rasys[] = {
-            {"gb","gambatte"},{"gbc","gambatte"},{"gba","mgba"},
-            {"genesis","genesis_plus_gx"},{"nes","fceumm"},{"snes","snes9x"},
-            {"n64","mupen64plus_next"},{"nds","melonds"},
-            {"arcade","fbneo"},{"neogeo","fbneo"},   // arcade romsets (jpark.zip etc.) need the FBNeo core, not the GB default
-        };
-        char coreslot[160] = "sdmc:/retroarch/cores/gambatte_libretro_libnx.nro";
-        const char *sl = strrchr(romarg,'/');
-        if(sl){ const char *se=sl; while(se>romarg && se[-1]!='/') se--;
-            char sys[24]; size_t nn=(size_t)(sl-se); if(nn>=sizeof(sys)) nn=sizeof(sys)-1;
-            memcpy(sys,se,nn); sys[nn]='\0';
-            for(size_t i=0;i<sizeof(rasys)/sizeof(rasys[0]);i++)
-                if(!strcmp(sys,rasys[i].sys)){ snprintf(coreslot,sizeof(coreslot),"sdmc:/retroarch/cores/%s_libretro_libnx.nro",rasys[i].core); break; }
-        }
+        // The core comes from the game's system (sv_core_for_slug); the folder it sits in is the fallback.
+        char coreslot[400]=""; const char*core=sv_core_for_slug(g->slug);
+        if(!core){ const char*sl=strrchr(romarg,'/'); if(sl){ const char*se=sl; while(se>romarg&&se[-1]!='/') se--; char sys[48]; snprintf(sys,sizeof sys,"%.*s",(int)(sl-se),se); core=sv_core_for_slug(sys); } }
+        SvGame sg; sv_for_game(g,&sg); const char*croot=sg.root[0]?sg.root:"sdmc:/retroarch";      // where this RetroArch keeps cores/
+        if(core) snprintf(coreslot,sizeof(coreslot),"%s/cores/%s_libretro_libnx.nro",croot,core);
         struct stat cst;
-        if(stat(coreslot,&cst)!=0){            // core NRO not installed: fall back to opening the frontend menu
+        if(!coreslot[0] || stat(coreslot,&cst)!=0){   // no core for this system, or not installed: open the frontend menu
             snprintf(args,sizeof(args),"\"%s\"",nro); loadnro=nro;
-            logline("RA core %s missing - opening RetroArch menu instead",coreslot);
+            logline("RA core %s missing for \"%s\" - opening RetroArch's menu instead",coreslot[0]?coreslot:"(none)",g->slug);
         } else {
             // argv[0] is skipped by RA (optind=1); argv[1] must be the content, with no options before it.
             snprintf(args,sizeof(args),"\"%s\" \"%s\"",coreslot,romarg);
@@ -2392,6 +2265,7 @@ static void launch_game(const Game*g){
             snprintf(args,sizeof(args),"\"%s\" \"%s\"",nro,romarg);   // PPSSPP, Dolphin, melonDS: accept argv[1]
         }
     }
+    last_game_write(g);
     envSetNextLoad(loadnro,args);
     logline("opening args=%s (emu=%s); ROM present at %s",args,emu_name(emu),rom);
     g_launch=1;   // breaks the main loop; the emulator loads when romM2NX exits
@@ -2402,13 +2276,11 @@ static void launch_game(const Game*g){
 static void draw_update_modal(void){
     frame_begin(); topbar("Updating romM2NX");
     float bw=760, bh=240, bx=(g_w-bw)*0.5f, by=(g_h-bh)*0.5f;
-    rect(bx,by,bw,bh, 0.07f,0.07f,0.09f,0.98f);
-    rect(bx,by,bw,3, g_acc[0],g_acc[1],g_acc[2],1.0f);
-    text(&g_font,bx+30,by+54,"Downloading update...",bw-60,g_on[0],g_on[1],g_on[2],1.0f);
+    panel(bx,by,bw,bh);
+    text(&g_font,bx+30,by+54,"Downloading update...",bw-60,TXT);
     float px=bx+30, py=by+96, pw=bw-60, ph=28;
-    rect(px,py,pw,ph, 0.03f,0.03f,0.05f,1.0f);
     double frac = g_upd_total>0 ? g_upd_now/g_upd_total : 0; if(frac<0)frac=0; if(frac>1)frac=1;
-    rect(px,py,(float)(pw*frac),ph, g_acc[0],g_acc[1],g_acc[2],1.0f);
+    bar_progress(px,py,pw,ph,frac);
     char line[96];
     if(g_upd_total>0) snprintf(line,sizeof(line),"%.1f / %.1f MB   (%d%%)",g_upd_now/1048576.0,g_upd_total/1048576.0,(int)(frac*100));
     else              snprintf(line,sizeof(line),"%.1f MB",g_upd_now/1048576.0);
@@ -2447,9 +2319,17 @@ static int https_to_file(const char*url,const char*path,int progress){
     if(code && code!=200 && code!=206){ logline("https %s: HTTP %ld",url,code); return 0; }
     return 1;
 }
+// Semantic version order: 2.0.0-beta.1 < 2.0.0-beta.2 < 2.0.0 < 2.0.1. Old two-part tags (1.06) work too.
+static int ver_cmp(const char*a,const char*b){
+    if(*a=='v'||*a=='V')a++; if(*b=='v'||*b=='V')b++;
+    for(int i=0;i<3;i++){ long x=0,y=0; while(isdigit((unsigned char)*a)) x=x*10+(*a++-'0'); while(isdigit((unsigned char)*b)) y=y*10+(*b++-'0'); if(x!=y) return x<y?-1:1; if(*a=='.')a++; if(*b=='.')b++; }
+    if(!*a||!*b) return *a?-1:*b?1:0;                    // a pre-release comes before the release itself
+    while(*a&&*b){ if(isdigit((unsigned char)*a)&&isdigit((unsigned char)*b)){ long x=strtol(a,(char**)&a,10),y=strtol(b,(char**)&b,10); if(x!=y) return x<y?-1:1; } else { if(*a!=*b) return *a<*b?-1:1; a++; b++; } }
+    return *a?1:*b?-1:0;
+}
 // Ask GitHub for the newest release; fill g_upd_tag / g_upd_url and set g_upd_state.
 // Stable channel uses /releases/latest (GitHub skips pre-releases there). Beta channel pulls
-// the full /releases list and takes the newest entry, so pre-releases are included.
+// the full /releases list and takes the highest version, so pre-releases are included.
 static void check_update(void){
     char jp[256]; snprintf(jp,sizeof(jp),"%s/update.json",BASE_DIR);
     if(!https_to_file(g_beta?GH_LIST:GH_LATEST,jp,0)){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - no network or GitHub unreachable"); return; }
@@ -2458,8 +2338,9 @@ static void check_update(void){
     if(!body){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - couldn't read response"); return; }
     cJSON*root=cJSON_Parse(body); free(body);
     if(!root){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - bad response"); return; }
-    // Beta: the response is an array of releases (newest first) - use the first entry.
-    cJSON*rel = cJSON_IsArray(root) ? cJSON_GetArrayItem(root,0) : root;
+    // Beta: the response is an array of releases. Take the highest version that has an .nro, whatever order GitHub lists them in.
+    cJSON*rel=NULL; if(!cJSON_IsArray(root)) rel=root; else { cJSON*r=NULL; const char*best=NULL; cJSON_ArrayForEach(r,root){ cJSON*t=cJSON_GetObjectItem(r,"tag_name"),*as=cJSON_GetObjectItem(r,"assets"),*x=NULL; int nro=0; if(!cJSON_IsString(t)||cJSON_IsTrue(cJSON_GetObjectItem(r,"draft"))) continue;
+        if(cJSON_IsArray(as)) cJSON_ArrayForEach(x,as){ cJSON*n=cJSON_GetObjectItem(x,"name"); if(cJSON_IsString(n)&&strlen(n->valuestring)>4&&!strcasecmp(n->valuestring+strlen(n->valuestring)-4,".nro")) nro=1; } if(nro&&(!best||ver_cmp(t->valuestring,best)>0)){ best=t->valuestring; rel=r; } } }
     if(!rel){ g_upd_state=3; copy_field(g_result,sizeof(g_result),g_beta?"No beta releases published yet":"Update check failed - no release found"); cJSON_Delete(root); return; }
     cJSON*jt=cJSON_GetObjectItem(rel,"tag_name");
     const char*tag=cJSON_IsString(jt)?jt->valuestring:"";
@@ -2472,11 +2353,10 @@ static void check_update(void){
     }
     copy_field(g_upd_tag,sizeof(g_upd_tag),tag);
     const char*ch = g_beta?"beta":"stable";
-    const char*t=tag; if(t[0]=='v'||t[0]=='V') t++;      // compare "v1.1" to ROMM_VER "1.1"
     if(!tag[0]){ g_upd_state=3; copy_field(g_result,sizeof(g_result),"Update check failed - no release found"); }
-    else if(!strcmp(t,ROMM_VER)){ g_upd_state=1; snprintf(g_result,sizeof(g_result),"Up to date (v%s, %s channel)",ROMM_VER,ch); }
+    else if(ver_cmp(tag,ROMM_VER)<=0){ g_upd_state=1; snprintf(g_result,sizeof(g_result),"Up to date (v%s, %s channel)",ROMM_VER,ch); }   // never "update" to an older version
     else if(!g_upd_url[0]){ g_upd_state=3; snprintf(g_result,sizeof(g_result),"%s is out, but it has no .nro asset yet",tag); }
-    else { g_upd_state=2; snprintf(g_result,sizeof(g_result),"Update %s available (%s) - press A to download",tag,ch); }
+    else { g_upd_state=2; snprintf(g_result,sizeof(g_result),"Update %s is available (%s)",tag,ch); }
     cJSON_Delete(root);
 }
 // Step 1: download the new .nro beside the running one (progress window shown live).
@@ -2494,12 +2374,11 @@ static void do_update(void){
 static void draw_update_done_modal(void){
     frame_begin(); topbar("Update ready");
     float bw=760, bh=240, bx=(g_w-bw)*0.5f, by=(g_h-bh)*0.5f;
-    rect(bx,by,bw,bh, 0.07f,0.07f,0.09f,0.98f);
-    rect(bx,by,bw,3, g_acc[0],g_acc[1],g_acc[2],1.0f);
+    panel(bx,by,bw,bh);
     char l[96]; snprintf(l,sizeof(l),"Update %s downloaded.",g_upd_tag[0]?g_upd_tag:"");
-    text(&g_font,bx+30,by+58,l,bw-60,g_on[0],g_on[1],g_on[2],1.0f);
+    text(&g_font,bx+30,by+58,l,bw-60,TXT);
     text(&g_small,bx+30,by+100,"romM2NX will close and reopen on the new version.",bw-60,TXT_R,TXT_G,TXT_B,1.0f);
-    text(&g_font,bx+30,by+bh-34,"A  Restart now         B  Later",bw-60,g_acc[0],g_acc[1],g_acc[2],1.0f);
+    { float kx=bx+30,ky=by+bh-40; kx+=key_glyph(kx,ky,"A")+8; text(&g_mid,kx,ky+7,"Restart now",0,ACC); kx+=text_w(&g_mid,"Restart now")+30; kx+=key_glyph(kx,ky,"B")+8; text(&g_mid,kx,ky+7,"Later",0,DIM); }
     frame_end();
 }
 // Step 2: swap the downloaded .nro in and relaunch into it (called when the user picks "Restart now").
@@ -2518,7 +2397,7 @@ static double g_dlf_confirm_until=0;
 static int    g_dlf_confirm_idx=-1;
 static void delete_game(const Game*g){
     char rom[700]; if(!game_local_path(g,rom,sizeof(rom))){ toast("Nothing to delete - not downloaded"); return; }
-    if(remove(rom)==0){ char m[260]; const char*bn=strrchr(rom,'/'); bn=bn?bn+1:rom; snprintf(m,sizeof(m),"Deleted: %s",bn); toast(m); logline("deleted %s",rom); }
+    if(remove(rom)==0){ char m[260]; const char*bn=strrchr(rom,'/'); bn=bn?bn+1:rom; snprintf(m,sizeof(m),"Deleted: %s",bn); toast(m); logline("deleted %s",rom); inst_drop_path(rom); }
     else { toast("Couldn't delete the file"); logline("delete failed %s: %s",rom,strerror(errno)); }
     scan_downloads(); refresh_installed();
 }
@@ -2691,12 +2570,12 @@ static void draw_fb(void){
         char lbl[300]; int sel=(r==g_fb.sel);
         if(!root && r==0) snprintf(lbl,sizeof(lbl),"..   (up one level)");
         else { int j=r-(root?0:1); int isdir=(j<g_fb.ndir); snprintf(lbl,sizeof(lbl),isdir?"%s/":"%s",g_fb.ent[j]); }
-        if(sel) rect(20,ry,g_w-40,rh-4,g_acc[0],g_acc[1],g_acc[2],0.85f);
+        if(sel) sel_box(28,ry,g_w-56,rh-4);
         float base=ry+rh*0.5f+g_font.px*0.34f;
         text(&g_font,44,base,lbl,g_w-80,sel?g_on[0]:TXT_R,sel?g_on[1]:TXT_G,sel?g_on[2]:TXT_B,1.0f);
     }
-    footer(g_fb.pickfile?"A open folder / pick .nro   B back   - cancel"
-                        :"A open   B back   X use this folder   Y new folder   - cancel");
+    footer(g_fb.pickfile?"A Open|B Up a level|- Cancel"
+                        :"A Open|B Up a level|X Use this folder|Y New folder|- Cancel");
     frame_end();
 }
 // Handle one frame of input while the browser is open.
@@ -2813,14 +2692,14 @@ static void draw_missg(int sel){
         if(i<g_nmg){
             human_size(g_mg[i].size,hs,sizeof(hs));
             copy_field(lab,sizeof(lab),g_mg[i].name);
-            snprintf(val,sizeof(val),"%s   (A to queue)",hs[0]?hs:"size unknown");
+            snprintf(val,sizeof(val),"%s",hs[0]?hs:"size unknown");
         } else {
             copy_field(lab,sizeof(lab),"Queue all");
-            snprintf(val,sizeof(val),"%d game(s)   (A to queue them all)",g_nmg);
+            snprintf(val,sizeof(val),"%d game(s)",g_nmg);
         }
         settings_row(i,sel,y-scroll*rh,rh,lab,val);
     }
-    footer("Up/Down select   A queue   B back");
+    footer("A Download|B Back");
     draw_toast();
     frame_end();
 }
@@ -2844,14 +2723,14 @@ static void draw_miss(int sel){
             for(int p=0;p<g_nplat;p++) if(g_platforms[p].id==g_miss[i].pid){ pn=g_platforms[p].name; break; }
             copy_field(lab,sizeof(lab),pn);
             char hs[24]; human_size(g_miss[i].bytes,hs,sizeof(hs));
-            snprintf(val,sizeof(val),"%d missing of %d   %s   (A open, Y queue)",g_miss[i].missing,g_miss[i].total,hs);
+            snprintf(val,sizeof(val),"%d missing of %d   %s",g_miss[i].missing,g_miss[i].total,hs);
         } else {
             copy_field(lab,sizeof(lab),"Download all");
-            snprintf(val,sizeof(val),"%d game(s)   (A to queue them all)",g_miss_total);
+            snprintf(val,sizeof(val),"%d game(s)",g_miss_total);
         }
         settings_row(i,sel,y-scroll*rh,rh,lab,val);
     }
-    footer("Up/Down select   A open   Y queue system   B back");
+    footer("A Open|Y Download all of it|B Back");
     if(fr[0]){ float fw=text_w(&g_font,fr);
                text(&g_font,g_w-40-fw,g_h-18,fr,0,g_acc[0],g_acc[1],g_acc[2],1.0f); }
     draw_toast();
@@ -2868,13 +2747,13 @@ static void draw_cpick(void){
     topbar(ct);
     const char*set = emu_consoles(g_cp.emu);
     if(g_nplat==0){
-        text(&g_font,60,180,"No libraries loaded yet. Set your server in Settings, open the Library once, then come back.",g_w-120,DIM_R,DIM_G,DIM_B,1.0f);
-        footer("B back"); frame_end(); return;
+        text(&g_font,60,180,"No libraries loaded yet. Set up your server first, then come back.",g_w-120,DIM_R,DIM_G,DIM_B,1.0f);
+        footer("B Back"); frame_end(); return;
     }
     float top=92, rh=46; int vis=(int)((g_h-48-top)/rh); if(vis<1)vis=1;
     int scroll=g_cp_scroll; if(g_cp.sel<scroll)scroll=g_cp.sel; if(g_cp.sel>=scroll+vis)scroll=g_cp.sel-vis+1; if(scroll<0)scroll=0; g_cp_scroll=scroll;
     for(int i=scroll;i<g_nplat&&i<scroll+vis;i++){ float ry=top+(i-scroll)*rh; int sel=(i==g_cp.sel);
-        if(sel) rect(20,ry,g_w-40,rh-4,g_acc[0],g_acc[1],g_acc[2],0.85f);
+        if(sel) sel_box(28,ry,g_w-56,rh-4);
         float base=ry+rh*0.5f+g_font.px*0.34f;
         int on=csv_has(set,g_platforms[i].slug);
         // checkbox
@@ -2887,7 +2766,7 @@ static void draw_cpick(void){
         char cnt[32]; snprintf(cnt,sizeof(cnt),"%d games",g_platforms[i].count);
         text(&g_font,g_w-220,base,cnt,200,sel?g_on[0]:DIM_R,sel?g_on[1]:DIM_G,sel?g_on[2]:DIM_B,1.0f);
     }
-    footer("Up/Down move   A toggle   B save & back");
+    footer("A Tick or untick|B Save and go back");
     frame_end();
 }
 static void cpick_input(u64 k){
@@ -2909,9 +2788,7 @@ static void cpick_input(u64 k){
 // ---- touch hit-tests: return the index a tap lands on, or -1 ----------------
 static int topbar_hit(void){
     if(!g_tap || g_tapy<0 || g_tapy>74) return -1;
-    float tw[3], total=0; for(int i=0;i<3;i++){ tw[i]=text_w(&g_font,TABS[i])+28; total+=tw[i]+8; }
-    float x=g_w-total-16;
-    for(int i=0;i<3;i++){ if(g_tapx>=x && g_tapx<x+tw[i]) return i; x+=tw[i]+8; }
+    for(int i=0;i<3;i++){ float w,x=tab_x(i,&w); if(g_tapx>=x&&g_tapx<x+w) return i; }
     return -1;
 }
 static int list_row_hit(float top,float rh,int scroll,int count){   // generic vertical list
@@ -2920,39 +2797,22 @@ static int list_row_hit(float top,float rh,int scroll,int count){   // generic v
 }
 static int grid_hit(void){
     if(!g_tap) return -1;
-    int cols=GRID_COLS; float marginx=40, top=92;
-    float cellw=(g_w-2*marginx)/cols, coverw=cellw-20, coverh=coverw*1.35f, cellh=coverh+42;
+    int cols=GRID_COLS; float marginx=40, top=96;
+    float cellw=(g_w-2*marginx)/cols, coverw=cellw-24, coverh=coverw*1.35f, cellh=coverh+44;
     int visrows=(int)((g_h-48-top)/cellh); if(visrows<1)visrows=1;
     if(g_tapy<top || g_tapx<marginx || g_tapx>=g_w-marginx) return -1;
     int c=(int)((g_tapx-marginx)/cellw); if(c<0||c>=cols) return -1;
     int rrel=(int)((g_tapy-top)/cellh); if(rrel<0||rrel>=visrows) return -1;
     int v=(g_grid_scroll+rrel)*cols+c; return (v>=0 && v<g_nview)?v:-1;
 }
-static int detail_hit(void){      // mirrors draw_detail's button grid
-    if(!g_tap) return -1;
-    float ix0=400, bw=400, gap=14, half=(bw-gap)/2, cx2=ix0+half+gap;
-    float r0y=300, r0h=80;
-    if(hit(ix0,r0y,half,r0h)) return D_DOWNLOAD;
-    if(hit(cx2,r0y,half,r0h)) return D_PLAY;
-    float dy=r0y+r0h+gap, dh=60; if(hit(ix0,dy,bw,dh)) return D_DELETE;
-#if ROMM_SAVESYNC
-    float sh=56, s2y=dy+dh+gap, s3y=s2y+sh+gap;   // mirrors the 2x2 sync grid
-    if(hit(ix0,s2y,half,sh)) return D_SAVE_UP;
-    if(hit(cx2,s2y,half,sh)) return D_SAVE_DN;
-    if(hit(ix0,s3y,half,sh)) return D_STATE_UP;
-    if(hit(cx2,s3y,half,sh)) return D_STATE_DN;
-#endif
-    return -1;
-}
+static int detail_hit(void){ if(!g_tap) return -1; for(int b=0;b<D_NBTN;b++){ float x,y,w,h; detail_btn(b,&x,&y,&w,&h); if(hit(x,y,w,h)) return b; } return -1; }
 
 // ---- first-run login splash -------------------------------------------------
 static int needs_login(void){ return g_host[0]==0 || g_user[0]==0; }
 // A branded full-screen frame used between the setup keyboard prompts.
 static void splash_frame(const char*line1,const char*line2){
     frame_begin();
-    rect(0,0,g_w,g_h, BG_R,BG_G,BG_B,1.0f);
-    rect(0,0,g_w,6, g_acc[0],g_acc[1],g_acc[2],1.0f);
-    const char*ttl="romM2NX";
+    draw_icon("switch-2",g_w*0.5f-70,g_h*0.5f-250,140,1); const char*ttl="romM2NX";
     text(&g_big, g_w*0.5f-text_w(&g_big,ttl)*0.5f, g_h*0.5f-70, ttl,0, g_acc[0],g_acc[1],g_acc[2],1.0f);
     if(line1&&line1[0]) text(&g_font, g_w*0.5f-text_w(&g_font,line1)*0.5f, g_h*0.5f-4, line1,g_w-80, TXT_R,TXT_G,TXT_B,1.0f);
     if(line2&&line2[0]) text(&g_small,g_w*0.5f-text_w(&g_small,line2)*0.5f, g_h*0.5f+34, line2,g_w-80, DIM_R,DIM_G,DIM_B,1.0f);
@@ -2975,13 +2835,13 @@ static void first_login_flow(PadState*pad){
         char e[160]; if(g_host[0])snprintf(e,sizeof(e),"%s:%s",g_host,g_port); else e[0]=0;
         splash_frame("Welcome. Enter your RomM server address.","for example  192.168.1.100:8080");
         if(!ask("RomM server address, e.g. 192.168.1.100:8080",0,e,sizeof(e)) || !e[0]){
-            if(g_host[0]) break; else continue;   // a server address is required to continue
+            if(g_host[0]) break; if(splash_prompt(pad,"romM2NX needs your RomM server's address to show your library.","A: enter it now        B: skip, set it up later in Settings")) continue; return;
         }
         copy_field(g_host,sizeof(g_host),e); copy_field(g_port,sizeof(g_port),"8080");
         char*c=strchr(g_host,':'); if(c){*c=0; copy_field(g_port,sizeof(g_port),c+1);}
         splash_frame("Checking your server...",NULL);
         if(!test_connection()){
-            if(splash_prompt(pad, g_conn_result, "A  re-enter address      B  use it anyway")) continue;
+            if(splash_prompt(pad, g_conn_result, "A: type it again        B: use it anyway")) continue;
         }
         break;
     }
@@ -2998,7 +2858,7 @@ int main(int argc, char**argv){
     // Remember the path we were launched from, so the self-updater can replace it.
     if(argc>0 && argv[0]){ const char*p=argv[0]; size_t L=strlen(p);
         if(L>4 && !strcasecmp(p+L-4,".nro")) copy_field(g_self_nro,sizeof(g_self_nro),p); }
-    padConfigureInput(1,HidNpadStyleSet_NpadStandard); PadState pad; padInitializeDefault(&pad);
+    padConfigureInput(1,HidNpadStyleSet_NpadStandard); PadState pad; padInitializeDefault(&pad); g_pad=&pad;
     hidInitializeTouchScreen();
     mkdir("sdmc:/switch",0777); mkdir(BASE_DIR,0777);
     // Big TCP buffers = wide receive window = downloads can hit real LAN speed.
@@ -3018,14 +2878,14 @@ int main(int argc, char**argv){
                  (unsigned)(scfg.tcp_rx_buf_size/1024),(unsigned)(scfg.tcp_rx_buf_max_size/1024),(unsigned)scfg.sb_efficiency,(unsigned)scfg.num_bsd_sessions);
     curl_global_init(CURL_GLOBAL_DEFAULT);   // for the HTTPS self-updater
 
+    load_config();                           // before the first frame, so it already has the right look
     if(gl_init()<0){ return 1; }
+    apply_theme();
     plInitialize(PlServiceType_User);
     PlFontData fd; bool havefont = R_SUCCEEDED(plGetSharedFontByType(&fd,PlSharedFontType_Standard));
-    if(havefont){ bake_font(&g_font,(const unsigned char*)fd.address,26.0f); bake_font(&g_big,(const unsigned char*)fd.address,40.0f);
-                  bake_font(&g_small,(const unsigned char*)fd.address,19.0f); }
+    if(havefont){ const unsigned char*tt=(const unsigned char*)fd.address; bake_font(&g_font,tt,26.0f); bake_font(&g_big,tt,40.0f); bake_font(&g_mid,tt,22.0f); bake_font(&g_small,tt,18.5f); }
     else logline("shared font load failed");
 
-    load_config();
     inst_load();   // remembered download locations (rom id -> on-disk path) for reliable install detection
     if(needs_login()) first_login_flow(&pad);   // first boot (or after Clear saved login): guided setup
     if(strcmp(g_seenver,ROMM_VER)!=0){ g_changelog=1; g_cl_first=1; g_cl_scroll=0; }   // first launch of a new version
@@ -3033,6 +2893,8 @@ int main(int argc, char**argv){
     if(g_host[0]&&g_user[0]&&load_platforms()>0){ g_tab=0; lmode=MODE_PLATFORMS; }
     else if(g_host[0]&&g_user[0]&&build_offline_library()>0){ g_tab=0; lmode=MODE_LIST; }   // server unreachable: show downloaded games
     else g_tab=2;   // no server/login yet -> start on Settings
+
+    if(g_nplat>0) last_game_check();         // came back from a game? send its save if that is switched on
 
     while(appletMainLoop()){
         padUpdate(&pad); u64 k=padGetButtonsDown(&pad);
@@ -3076,7 +2938,7 @@ int main(int argc, char**argv){
         // Tapping a tab works from ANY screen, including Settings sub-menus and the browser.
         { int th=topbar_hit(); if(th>=0){
             g_fb.active=0; g_cp.active=0; g_subscreen=SUB_MAIN; changelog_dismiss();
-            if(lmode==MODE_DETAIL) lmode=MODE_LIST;
+            if(lmode==MODE_DETAIL||lmode==MODE_SAVES) lmode=MODE_LIST;
             if(th!=g_tab){ g_tab=th; if(g_tab==1)scan_downloads();
                 if(g_tab==0&&g_nplat==0&&g_host[0]&&g_user[0]){ if(load_platforms()>0)lmode=MODE_PLATFORMS; else if(build_offline_library()>0)lmode=MODE_LIST; } }
             g_tap=0;
@@ -3089,7 +2951,7 @@ int main(int argc, char**argv){
         if(!modal){
             int nt=g_tab;
             if(k&HidNpadButton_R)nt=(g_tab+1)%3; else if(k&HidNpadButton_L)nt=(g_tab+2)%3;
-            if(nt!=g_tab){ if(lmode==MODE_DETAIL)lmode=MODE_LIST; g_subscreen=SUB_MAIN; changelog_dismiss(); g_tab=nt;
+            if(nt!=g_tab){ if(lmode==MODE_DETAIL||lmode==MODE_SAVES)lmode=MODE_LIST; g_subscreen=SUB_MAIN; changelog_dismiss(); g_tab=nt;
                 if(g_tab==1)scan_downloads();
                 if(g_tab==0&&g_nplat==0&&g_host[0]&&g_user[0]){ if(load_platforms()>0)lmode=MODE_PLATFORMS; else if(build_offline_library()>0)lmode=MODE_LIST; }
             }
@@ -3113,10 +2975,15 @@ int main(int argc, char**argv){
 
         if(g_tab==0){                      // ---------- Library ----------
             if(lmode==MODE_PLATFORMS){
-                { int th=list_row_hit(84,46,g_plat_scroll,g_nplat); if(th>=0){ psel=th; k|=HidNpadButton_A; g_tap=0; } }
-                { int s=consume_drag(46); if(s){ psel-=s; if(psel<0)psel=0; else if(psel>g_nplat-1)psel=g_nplat-1; } }
-                if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(psel<g_nplat-1)psel++; }
-                if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(psel>0)psel--; }
+                { int th=plat_hit(); if(th>=0){ psel=th; k|=HidNpadButton_A; g_tap=0; } }
+                int col=g_pview?1:PG_COLS;
+                { int d=consume_drag(g_pview?PL_ROWH:PG_CH); if(d) psel-=d*col; }
+                if(k&HidNpadButton_Y){ g_pview^=1; g_plat_scroll=0; g_plat_px=0; save_config(); }
+                if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(psel+col<g_nplat) psel+=col; else if(psel/col<(g_nplat-1)/col) psel=g_nplat-1; }
+                if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(psel-col>=0) psel-=col; }
+                if(!g_pview&&(k&(HidNpadButton_Right|HidNpadButton_StickLRight))) psel++;
+                if(!g_pview&&(k&(HidNpadButton_Left|HidNpadButton_StickLLeft))) psel--;
+                if(psel>g_nplat-1) psel=g_nplat-1; if(psel<0) psel=0;
                 if(k&HidNpadButton_A){ g_search[0]=0; g_searchq[0]=0;   // fresh platform: drop any prior search
                     if(g_nplat>0 && load_games_for_platform(g_platforms[psel].id,g_platforms[psel].name)>0){ gsel=0; lmode=MODE_LIST; refresh_installed(); rebuild_view(); } }
                 if(k&HidNpadButton_X){                         // X: search every system at once
@@ -3130,7 +2997,7 @@ int main(int argc, char**argv){
                 }
                 draw_platforms(psel);
             } else if(lmode==MODE_LIST){
-                if(k&HidNpadButton_Y){ g_view^=1; }           // toggle cover grid <-> text list
+                if(k&HidNpadButton_Y){ g_view^=1; g_grid_scroll=0; g_grid_px=0; save_config(); }   // covers <-> list
                 // --- search / sort / filter (operate on the whole system, so pull all pages first) ---
                 if(k&HidNpadButton_X){                         // X: edit the name search ("" clears it) - server-side
                     char q[64]; copy_field(q,sizeof(q),g_search);
@@ -3163,7 +3030,7 @@ int main(int argc, char**argv){
                     if(gsel >= g_nview - 8){ if(load_more()>0) refresh_installed(); }
                 } else {                                       // cover grid
                     { int th=grid_hit(); if(th>=0){ gsel=th; k|=HidNpadButton_A; g_tap=0; } }
-                    { float ch=((g_w-80)/(float)GRID_COLS-20)*1.35f+42; int s=consume_drag(ch); if(s){ gsel-=s*GRID_COLS; } }
+                    { float ch=((g_w-80)/(float)GRID_COLS-24)*1.35f+44; int s=consume_drag(ch); if(s){ gsel-=s*GRID_COLS; } }
                     if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){ gsel++; }
                     if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){ gsel--; }
                     if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(gsel+GRID_COLS<g_nview)gsel+=GRID_COLS; }
@@ -3176,44 +3043,26 @@ int main(int argc, char**argv){
                     bsel=(gsel>=0&&gsel<g_nview&&g_games[g_vidx[gsel]].installed)?D_PLAY:D_DOWNLOAD; g_detail_open_t=now_sec(); }
                 if(k&HidNpadButton_B){ if(g_cur_pid!=-1) lmode=MODE_PLATFORMS; }   // offline flat list (-1) has no systems screen to go back to
                 if(g_view) draw_list_text(gsel); else draw_list(gsel);
+            } else if(lmode==MODE_SAVES){
+                if(!saves_input(k)) lmode=MODE_DETAIL;
+                if(lmode==MODE_SAVES){ draw_saves(); sv_idle(); } else draw_detail(g_vidx[gsel],bsel);
             } else {  // MODE_DETAIL — navigable buttons: Download / Open in emulator + full-width Delete
                 if(gsel<0||gsel>=g_nview){ lmode=MODE_LIST; }   // the view shifted under us (e.g. a filter hid this game)
                 else {
-                Game*gg=&g_games[g_vidx[gsel]];
+                Game*gg=&g_games[g_vidx[gsel]]; if(bsel==D_DOWNLOAD&&gg->installed) bsel=D_PLAY;   // it just finished
                 { int th=detail_hit(); if(th>=0){ bsel=th; k|=HidNpadButton_A; g_tap=0; } }
-                // grid nav:  [Download|Open]  /  [Delete]  /  [Upload save|Download save]  /  [Upload state|Download state]
-                if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){
-                    if(bsel==D_PLAY)bsel=D_DOWNLOAD;
-#if ROMM_SAVESYNC
-                    else if(bsel==D_SAVE_DN)bsel=D_SAVE_UP; else if(bsel==D_STATE_DN)bsel=D_STATE_UP;
-#endif
-                }
-                if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){
-                    if(bsel==D_DOWNLOAD)bsel=D_PLAY;
-#if ROMM_SAVESYNC
-                    else if(bsel==D_SAVE_UP)bsel=D_SAVE_DN; else if(bsel==D_STATE_UP)bsel=D_STATE_DN;
-#endif
-                }
-                if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){
-                    if(bsel==D_DELETE)bsel=D_DOWNLOAD;
-#if ROMM_SAVESYNC
-                    else if(bsel==D_SAVE_UP||bsel==D_SAVE_DN)bsel=D_DELETE;
-                    else if(bsel==D_STATE_UP)bsel=D_SAVE_UP; else if(bsel==D_STATE_DN)bsel=D_SAVE_DN;
-#endif
-                }
-                if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){
-                    if(bsel==D_DOWNLOAD||bsel==D_PLAY)bsel=D_DELETE;
-#if ROMM_SAVESYNC
-                    else if(bsel==D_DELETE)bsel=D_SAVE_UP;
-                    else if(bsel==D_SAVE_UP)bsel=D_STATE_UP; else if(bsel==D_SAVE_DN)bsel=D_STATE_DN;
-#endif
-                }
+                // [Play|Download] / [Saves & states] / [Delete]
+                if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){ if(bsel==D_DOWNLOAD)bsel=D_PLAY; }
+                if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){ if(bsel==D_PLAY&&!gg->installed)bsel=D_DOWNLOAD; }
+                if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(bsel==D_DELETE)bsel=D_SAVES; else if(bsel==D_SAVES)bsel=gg->installed?D_PLAY:D_DOWNLOAD; }
+                if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(bsel==D_DOWNLOAD||bsel==D_PLAY)bsel=D_SAVES; else if(bsel==D_SAVES)bsel=D_DELETE; }
+                if(k&HidNpadButton_StickR) launch_game(gg);
                 if(bsel!=D_DELETE) g_del_confirm_until=0;           // leaving Delete cancels the pending confirm
                 if(k&HidNpadButton_A){
                     switch(bsel){
-                        case D_DOWNLOAD: enqueue_dl(gg);
-                            toast(g_dl.active ? "Added to the download queue - see the Downloads tab"
-                                              : "Download started - check the Downloads tab for progress"); break;
+                        case D_DOWNLOAD: if(gg->installed){ toast("Already on this console"); break; } enqueue_dl(gg);
+                            toast(g_dl.active ? "Added to the download queue" : "Download started"); break;
+                        case D_SAVES:    open_saves(gg); lmode=MODE_SAVES; break;
                         case D_PLAY:     launch_game(gg);       break;
                         case D_DELETE: { char rp[700];
                             if(!game_local_path(gg,rp,sizeof(rp))){ toast("Nothing to delete - not downloaded"); break; }
@@ -3221,16 +3070,11 @@ int main(int argc, char**argv){
                                 if(gsel>=g_nview)gsel=g_nview-1; if(gsel<0)gsel=0; if(g_nview==0)lmode=MODE_LIST; }
                             else { g_del_confirm_until=now_sec()+4.0; toast("Press Delete again to remove this download"); }
                             break; }
-#if ROMM_SAVESYNC
-                        case D_SAVE_UP:   upload_asset(gg,0);   break;
-                        case D_SAVE_DN:   download_asset(gg,0); break;
-                        case D_STATE_UP:  upload_asset(gg,1);   break;
-                        case D_STATE_DN:  download_asset(gg,1); break;
-#endif
                     } }
                 else if(k&HidNpadButton_B){ lmode=MODE_LIST; }
                 }
-                if(lmode==MODE_DETAIL && gsel>=0 && gsel<g_nview) draw_detail(g_vidx[gsel],bsel);
+                if(lmode==MODE_SAVES) draw_saves();
+                else if(lmode==MODE_DETAIL && gsel>=0 && gsel<g_nview) draw_detail(g_vidx[gsel],bsel);
                 else if(g_view)draw_list_text(gsel); else draw_list(gsel);
             }
         } else if(g_tab==1){               // ---------- Downloads ----------
@@ -3244,7 +3088,7 @@ int main(int argc, char**argv){
                 if(now_sec()<g_dlf_confirm_until && g_dlf_confirm_idx==dsel){   // second press within the window: delete
                     g_dlf_confirm_until=0; g_dlf_confirm_idx=-1;
                     char p[256]; snprintf(p,sizeof(p),"%s/%s",g_dl_base,g_dlf[dsel]);
-                    if(remove(p)==0){
+                    if(remove(p)==0){ inst_drop_path(p);
                         for(int i=dsel;i<g_ndlf-1;i++){ copy_field(g_dlf[i],sizeof(g_dlf[i]),g_dlf[i+1]); g_dlfsz[i]=g_dlfsz[i+1]; }
                         g_ndlf--; if(dsel>g_ndlf-1)dsel=g_ndlf-1; if(dsel<0)dsel=0;
                         refresh_installed(); toast("Deleted from SD card");
@@ -3304,19 +3148,10 @@ int main(int argc, char**argv){
             if(k&HidNpadButton_A){
                 if(rasel==R_NRO){ g_result[0]=0; fb_open(FB_RA_NRO, g_ranro[0]?g_ranro:"sdmc:/switch"); }
                 else if(rasel==R_PLAYLIST){ g_result[0]=0; fb_open(FB_RA_PLAYLIST,g_ra_dir); }
-#if ROMM_SAVESYNC
                 else if(rasel==R_SAVES){ g_result[0]=0; fb_open(FB_RA_SAVES,g_sav_dir); }
                 else if(rasel==R_STATES){ g_result[0]=0; fb_open(FB_RA_STATES,g_sta_dir); }
-#endif
                 else if(rasel==R_CONSOLES){ g_result[0]=0; cpick_open(0); }
                 else if(rasel==R_REBUILD){ int ns=rebuild_all_playlists(); snprintf(g_result,sizeof(g_result),"Rebuilt %d playlist(s) - reload playlists in RetroArch",ns); }
-#if ROMM_SAVESYNC
-                else if(rasel>=NRSET){               // per-associated-console save/state extension
-                    int c=(rasel-NRSET)/2, kind=(rasel-NRSET)%2; char slug[64]=""; csv_nth(g_ra_consoles,c,slug,sizeof(slug));
-                    if(slug[0]){ char e[16]; ra_console_ext(slug,kind,e,sizeof(e));
-                        char prompt[128]; snprintf(prompt,sizeof(prompt),"%s %s extension, e.g. %s",slug,kind?"state":"save",kind?".state":".srm");
-                        if(ask(prompt,0,e,sizeof(e))){ ra_console_ext_set(slug,kind,e); save_config(); } } }
-#endif
             }
             if(k&HidNpadButton_B){ g_subscreen=SUB_EMU; g_result[0]=0; }
             if(g_subscreen==SUB_RA) draw_ra_settings(rasel); else draw_emu_list(emusel);
@@ -3328,14 +3163,9 @@ int main(int argc, char**argv){
             if(k&HidNpadButton_A && e>=1 && e<=g_ncust){
                 if(pssel==P_NRO){ g_result[0]=0; fb_open(FB_CUST_NRO, emu_nro(e)[0]?emu_nro(e):"sdmc:/switch"); g_fb.emu=e; }
                 else if(pssel==P_GAMES){ g_result[0]=0; fb_open(FB_CUST_GAMES, emu_games(e)[0]?emu_games(e):"sdmc:/switch"); g_fb.emu=e; }
-#if ROMM_SAVESYNC
                 else if(pssel==P_SAVES){ g_result[0]=0; fb_open(FB_CUST_SAVES, emu_sav(e)[0]?emu_sav(e):"sdmc:/switch"); g_fb.emu=e; }
                 else if(pssel==P_STATES){ g_result[0]=0; fb_open(FB_CUST_STATES, emu_sta(e)[0]?emu_sta(e):"sdmc:/switch"); g_fb.emu=e; }
-#endif
                 else if(pssel==P_CONSOLES){ g_result[0]=0; cpick_open(e); }
-#if ROMM_SAVESYNC
-                else if(pssel==P_IDMODE){ g_cust[e-1].idmode = !g_cust[e-1].idmode; save_config(); g_result[0]=0; }
-#endif
                 else if(pssel==P_MENU){ g_cust[e-1].menu = !g_cust[e-1].menu; save_config(); g_result[0]=0; }
             }
             if(k&HidNpadButton_B){ g_subscreen=SUB_EMU; g_result[0]=0; }
@@ -3389,18 +3219,22 @@ int main(int argc, char**argv){
             if(k&HidNpadButton_B){ g_subscreen=SUB_MISS; g_result[0]=0; }
             draw_missg(gsel);
         } else {                           // ---------- Settings (main) ----------
-            { int th=list_row_hit(96,64,0,NSET); if(th>=0){ ssel=th; k|=HidNpadButton_A; g_tap=0; } }
+            { int th=list_row_hit(88,SET_RH,0,NSET); if(th>=0){ ssel=th; k|=HidNpadButton_A; g_tap=0; } }
             if(k&(HidNpadButton_Down|HidNpadButton_StickLDown)){ if(ssel<NSET-1)ssel++; }
             if(k&(HidNpadButton_Up|HidNpadButton_StickLUp)){ if(ssel>0)ssel--; }
+            if(ssel==S_LOOK){ int d=(k&(HidNpadButton_Right|HidNpadButton_StickLRight))?1:(k&(HidNpadButton_Left|HidNpadButton_StickLLeft))?NLOOKS-1:0; if(d){ g_look=(look()-LOOKS+d)%NLOOKS; save_config(); } }
+            if(ssel==S_AUTOSAVE&&(k&(HidNpadButton_Right|HidNpadButton_StickLRight|HidNpadButton_Left|HidNpadButton_StickLLeft))) k|=HidNpadButton_A;
             if(ssel==S_THEME){
-                if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){ g_theme=(g_theme+1)%NTHEMES; apply_theme(); save_config(); }
-                if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){ g_theme=(g_theme+NTHEMES-1)%NTHEMES; apply_theme(); save_config(); }
+                if(k&(HidNpadButton_Right|HidNpadButton_StickLRight)){ g_accent=g_accent+1>=NTHEMES?-1:g_accent+1; save_config(); }
+                if(k&(HidNpadButton_Left|HidNpadButton_StickLLeft)){ g_accent=g_accent<0?NTHEMES-1:g_accent-1; save_config(); }
             }
             if(k&HidNpadButton_A){
                 if(ssel==S_SERVERSETUP){ g_subscreen=SUB_SERVER; svsel=0; g_result[0]=0; }
                 else if(ssel==S_MISSING){ copy_field(g_result,sizeof(g_result),"Scanning library..."); draw_settings(ssel);
                     scan_missing(); g_subscreen=SUB_MISS; ssel=0; g_miss_scroll=0; g_result[0]=0; }
-                else if(ssel==S_THEME){ g_theme=(g_theme+1)%NTHEMES; apply_theme(); save_config(); }
+                else if(ssel==S_THEME){ g_accent=g_accent+1>=NTHEMES?-1:g_accent+1; save_config(); }
+                else if(ssel==S_LOOK){ g_look=(look()-LOOKS+1)%NLOOKS; save_config(); }
+                else if(ssel==S_AUTOSAVE){ g_autosave^=1; save_config(); }
                 else if(ssel==S_EMU){ g_subscreen=SUB_EMU; emusel=0; g_result[0]=0; }
                 else if(ssel==S_UPDATE){ if(g_upd_state==2) do_update();
                     else { copy_field(g_result,sizeof(g_result),"Checking GitHub for updates..."); draw_settings(ssel); check_update(); } }
