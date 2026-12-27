@@ -15,3 +15,6 @@ last-response.txt
 # unused third-party prebuilt cores / headers (not part of romM2NX)
 lib/
 include/libretro.h
+
+# downloads of tools/make_titles.py
+tools/cache/
