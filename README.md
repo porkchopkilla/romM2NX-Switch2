@@ -2,7 +2,7 @@
 
 A native [RomM](https://github.com/rommapp/romm) client for the jailbroken **Nintendo Switch 2** (kaiHEN / Ounce homebrew). Browse your self-hosted RomM library on the console, download games straight to the SD card, hand them off to your emulators, and keep your saves in sync with your server, all from one place. And yes, this works with your own switch 2 .nup files stored on your server.
 
-> **Status:** beta — **v2.2.0-beta.1**, a test build. For everyday use, get the [latest stable release](../../releases/latest). To test this one, turn on **Beta updates** in *Settings → Server setup*, or download it from the [releases page](../../releases).
+> **Status:** beta — **v2.2.0-beta.2**, a test build. For everyday use, get the [latest stable release](../../releases/latest). To test this one, turn on **Beta updates** in *Settings → Server setup*, or download it from the [releases page](../../releases).
 
 <p align="center">
   <img src="docs/screenshots/slideshow.gif" width="860" alt="Slideshow of romM2NX on a Switch 2: the systems screen, a game's page and the settings">
@@ -26,6 +26,8 @@ Please don't use it, or open issues/requests, for piracy. This project won't add
 ## New in 2.2.0
 
 - **Play away from home.** The server address takes `https://` now, for browsing, covers, downloads and saves. [How to set it up](#7-play-away-from-home-optional)
+- **Unzip games** on the console: `.zip`, `.7z` and `.rar`, by hand or after every download. [How it works](#8-unzip-games-optional)
+- **Open a game's page from the Downloads tab** with **A** or a tap.
 - **Test server connection** also checks your login, and says what is wrong when something is.
 - **Your login stays saved** when a proxy answers with an error page or a redirect.
 
@@ -51,7 +53,7 @@ The full list is in the app, under *Settings → What's new*.
 - **Save & save-state sync** — every game has a **Saves & states** screen showing what's on the console next to what's on your RomM server, and copies either way. See [how it works](#saves--states).
 - **Browse your RomM library** in native 1080p — systems as cards or a list with RomM's own controller icons, games as a cover grid or a clean title list with the cover, size and description beside it (**Y** switches views).
 - **Nine looks and 20 accent colors** — RomM, Cover Colors (the app takes its colors from the selected game), Acrylic, Brutal, Midnight, Daylight, Synthwave, Terminal and Pocket, under *Settings → Look*.
-- **Fast downloads** straight to the SD card — multi-stream chunked transfers, a download queue that skips duplicates and games you already have, live progress, speed and time left. Files are written as `.part` and renamed only when complete, so an interrupted download is never mistaken for an installed game. On the **Downloads** tab, *Minus* deletes a file and *Y* clears the queue.
+- **Fast downloads** straight to the SD card — multi-stream chunked transfers, a download queue that skips duplicates and games you already have, live progress, speed and time left. Files are written as `.part` and renamed only when complete, so an interrupted download is never mistaken for an installed game. On the **Downloads** tab, *A* opens the game's page, *Minus* deletes a file and *Y* clears the queue.
 - **Launch straight into a game** — press **RS** in the library (or *Play* on the game screen) and the game boots directly: RetroArch chain-loads the matching core, SW2PS2 boots through its `launch.json`, and anything else is handed the ROM. Each emulator has a **Launch into** setting (the game, or the emulator's own menu) for launchers that can't boot a title directly.
 - **Find what's missing** — *Settings → Missing downloads* checks every game of every system against your SD card, with counts, sizes and free space, and queues one, a whole system, or everything. Bulk downloads ask first, skip what doesn't fit on the card, and wait if the server stops answering.
 - **SD free space, always in view**, and every delete needs a second press to confirm.
@@ -61,6 +63,7 @@ The full list is in the app, under *Settings → What's new*.
 - **Any size of library** — long lists and covers load in the background while you scroll, with no limit on the number of games. Covers are kept on the SD card for next time.
 - **Hide duplicate titles** — per emulator, list each game once in the region you prefer. See [how it chooses](#6-hide-duplicate-titles-optional).
 - **Cover arts for your emulators** — each emulator can have a cover arts folder. *Download cover arts* then gets the covers of the games on your console, only for the systems that emulator runs. See [how to set it up](#5-cover-arts-for-your-emulators-optional).
+- **Unzip games** — turn a `.zip`, `.7z` or `.rar` into the game itself, with a button on its page or automatically for the systems you choose. See [how it works](#8-unzip-games-optional).
 - **Works away from home** — enter your server's `https://` address to browse, download and sync from anywhere. See [how to set it up](#7-play-away-from-home-optional).
 - **Works offline as a launcher** — if the RomM server can't be reached, romM2NX opens straight to the games you've already downloaded, with their covers, and launches them with no connection.
 - **Built-in updater** — *Settings → Check for updates* downloads the latest `.nro` from GitHub and restarts into it. An opt-in **beta channel** (in *Server setup*) includes pre-release builds.
@@ -154,6 +157,24 @@ There is one address at a time. If the `https://` one also opens at home, you ca
 - **Extra login pages can't be used.** If something in front of RomM asks for its own login (Authelia, Cloudflare Access), it has to let romM2NX through to RomM's own login. The same goes for Cloudflare's browser checks.
 - The server has to allow TLS 1.2, which nearly all do.
 
+### 8. Unzip games (optional)
+
+Some emulators run zipped games as they are, others need the game itself. There are two ways to unzip:
+
+- **One game:** open its page and press **Unzip**, next to *Play*. If an archive can't be unzipped, the button says **Stays zipped** and why.
+- **After every download:** in an emulator's settings, open **Unzip after download** and tick the systems you want. It is off for every system until you do. Games that are already on the console aren't touched, use the button for those.
+
+`.zip`, `.7z` and `.rar` files with **one game inside** are unzipped. Everything else stays exactly as it is:
+
+- **Files that aren't archives**, such as `.iso`, `.nds` or `.chd`. You can tick a system that has both.
+- **Arcade games** (FBNeo, MAME, Neo Geo and so on). Their zip *is* the game, so arcade systems aren't in the list.
+- **Archives with several files**, such as a `.cue` with its `.bin` files, because all of them are needed together.
+- **Archives with a password**, or split into parts.
+
+**It needs room for both for a moment.** The unzipped game is written next to the archive, its checksum is compared, and only then is the archive deleted. A 700 MB zip that holds a 1.2 GB game needs 1.2 GB free. If there isn't enough room, or anything goes wrong, the archive stays and romM2NX tells you why. The next download in the queue waits until unzipping is done.
+
+You can carry on browsing meanwhile. Press the button again to stop. Closing romM2NX or starting another game stops it too, and leaves you with the archive. `.rar` and `.7z` files take longer than `.zip`.
+
 ## Everyday use
 
 Pick a system, then a game, and press **A** to open its page:
@@ -163,6 +184,7 @@ Pick a system, then a game, and press **A** to open its page:
 - **Download** fetches the game. You can keep browsing, and queue more. Progress is on the **Downloads** tab.
 - **Play** starts it in the emulator you chose. **RS** does the same straight from the list.
 - **Saves & states** copies saves to and from your server ([more below](#saves--states)).
+- **Unzip** is there for a game that came as an archive ([more here](#8-unzip-games-optional)).
 - **Delete download** asks for a second press, and only removes the game file. Your saves stay on the console, and the game stays on your server, ready to download again:
 
 <p align="center"><img src="docs/screenshots/not-downloaded.jpg" width="760" alt="The same page after deleting the download: the save is still on the console and the game can be downloaded again"></p>
@@ -211,6 +233,8 @@ romM2NX finds the files the way each emulator really stores them, so there is no
 - **A restored save doesn't show up in the game.** The emulator probably resumed from an auto state. Reset the game from the emulator's menu.
 - **GameCube saves aren't found.** Set Slot A to *GCI Folder* in Dolphin.
 - **Space is missing after a cancelled download.** Look for a file ending in `.part` on the **Downloads** tab and delete it with **Minus**.
+- **A game stayed zipped.** Its page says why. If the button does say **Unzip**, its system isn't ticked under *Unzip after download*. A second folder on your server for the same console is a system of its own, so tick that one too. If romM2NX says the archive is damaged, delete it and download it again; if it still is, the file on your server is damaged.
+- **RetroArch crashes on a zipped game.** Unzip it with the button and try again.
 - **The app stops at launch with error 2345-0001.** That build wasn't linked properly. Use the `.nro` from the release page, or run `make clean && make` again and look for `launch check: ok`.
 - **A game shows its console instead of a cover.** Your server has no cover for it, or only one in a format that can't be shown. Check the game in RomM.
 - **The same title is still listed twice.** Both may be on your console, or the file names say they are different games, which usually means RomM matched one of them wrongly.
@@ -252,6 +276,8 @@ From 2.0.0 on, romM2NX uses [semantic versioning](https://semver.org): `2.0.1` f
 Done in 2.2.0:
 
 - [x] Connect from outside your home network, over `https://`.
+- [x] Unzip games on the console.
+- [x] Open a game's page from the Downloads tab.
 
 Done in 2.1.0:
 
@@ -272,6 +298,7 @@ Still to do:
 - [ ] Resume interrupted downloads, and keep the queue after closing the app.
 - [ ] Say at startup when an update is available.
 - [ ] Sort by size.
+- [ ] Unzip disc sets with several files (`.cue` and `.bin`).
 - [ ] Read `.chd` images. For now, put the id in the file name: `Game [SLUS-20552].chd`.
 - [ ] Dolphin's single-file GameCube memory cards (`.raw`).
 - [ ] Harden the updater's TLS (verify the certificate against a bundled CA store).
@@ -287,6 +314,7 @@ Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 - Console and controller icons from the [RomM](https://github.com/rommapp/romm) project (AGPL-3.0) and Libretro (CC BY 4.0); see [assets/ATTRIBUTION.md](assets/ATTRIBUTION.md).
 - Regional titles from [libretro-database](https://github.com/libretro/libretro-database) (CC BY-SA 4.0) and the [Retool](https://github.com/unexpectedpanda/retool-clonelists-metadata) clone lists (BSD-3-Clause); see [assets/ATTRIBUTION.md](assets/ATTRIBUTION.md).
 - The list of certificate authorities from [Mozilla](https://wiki.mozilla.org/CA), via [certifi](https://github.com/certifi/python-certifi) (MPL 2.0).
+- `.7z` files are read with Igor Pavlov's [LZMA SDK](https://www.7-zip.org/sdk.html) (public domain) and `.rar` files with [dmc_unrar](https://github.com/DrMcCoy/dmc_unrar) by Sven Hesse (GPL 2.0 or later); see [assets/ATTRIBUTION.md](assets/ATTRIBUTION.md).
 - Thanks to the [RomM](https://github.com/rommapp/romm) project and the devkitPro / libnx and Ounce homebrew communities.
 
 ## License

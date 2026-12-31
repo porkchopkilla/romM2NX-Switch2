@@ -12,7 +12,7 @@ enum { SV_SAVE, SV_STATE };
 typedef struct {
     // filled in by the app
     int  rom_id, is_ra;                  // is_ra: routed through RetroArch
-    char emu_name[48], nro[256], slug[48];
+    char emu_name[48], nro[256], slug[96];
     char rom[700];                       // the game on the SD card, "" if it isn't downloaded
     char fsname[256];                    // RomM's file name, used when it isn't
     char user_sav[256], user_sta[256], user_games[256];   // folders from Settings (extra places to look)
