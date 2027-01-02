@@ -24,6 +24,7 @@ The code is plain C, using libnx, EGL/GLES, stb and cJSON:
 - `source/main.c`: the app itself (screens, networking, downloads, launching).
 - `source/sv_emu.c`: where each emulator keeps saves and states, and how they travel.
 - `source/sv_fmt.c`: the file formats behind that (zip, RZIP, disc ids, PS2 memory cards).
+- `source/unpack*.c`: reading `.zip`, `.7z` and `.rar`. `source/lzma` and `source/unrar` are other people's libraries, see [ATTRIBUTION](assets/ATTRIBUTION.md).
 - `source/icons.c` + `assets/icons.pak`: the platform icons.
 
 `sv_emu.c` and `sv_fmt.c` use no console APIs, so they can be compiled and tested on a PC.

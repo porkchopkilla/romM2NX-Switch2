@@ -53,3 +53,18 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Certificate authorities
+
+`assets/ca.pak` holds the authorities trusted for `https://` servers. It is Mozilla's list as packaged by
+[certifi](https://github.com/certifi/python-certifi) 2026.11.20, under the
+[Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/), stored as plain DER certificates by `tools/make_ca.py`.
+
+## Archives
+
+- `source/lzma` is part of the [LZMA SDK](https://www.7-zip.org/sdk.html) by Igor Pavlov, which is in the public domain.
+  Unchanged; checksums come from zlib instead of the SDK's own code.
+- `source/unrar/dmc_unrar.c` is [dmc_unrar](https://github.com/DrMcCoy/dmc_unrar) 1.8.0, Copyright (c) 2017, 2019-2020, 2026 by Sven Hesse,
+  under the [GNU General Public License](../source/unrar/COPYING), version 2 or any later version. The RAR formats belong
+  to Alexander Roshal. Changes: a file with a blank date no longer reads outside a table. The size limits are set in
+  `source/unpack_rar.c`.

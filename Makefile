@@ -15,7 +15,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 # independent of the folder name.
 TARGET		:=	romM2NX
 BUILD		:=	build
-SOURCES		:=	source
+SOURCES		:=	source source/lzma
 DATA		:=	data
 INCLUDES	:=	include
 #ROMFS	:=	romfs
@@ -23,7 +23,7 @@ INCLUDES	:=	include
 # Homebrew metadata (shown in the homebrew menu)
 APP_TITLE	:=	romM2NX
 APP_AUTHOR	:=	porkchopkiller
-APP_VERSION	:=	2.1.0
+APP_VERSION	:=	2.2.0
 
 # 256x256 JPEG shown as the app tile in the homebrew menu.
 ICON		:=	icon.jpg
@@ -31,7 +31,7 @@ ICON		:=	icon.jpg
 #---------------------------------------------------------------------------------
 # options for code generation
 #---------------------------------------------------------------------------------
-DEFINES	:=	-D__SWITCH2__
+DEFINES	:=	-D__SWITCH2__ -DZ7_PPMD_SUPPORT
 ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
 
 CFLAGS	:=	-g -Wall -Wno-misleading-indentation -Wno-format-truncation -Wno-stringop-truncation -O2 -ffunction-sections \
@@ -168,6 +168,9 @@ $(OFILES_SRC)	: $(HFILES_BIN)
 
 # the platform icons are linked in by icons.c
 icons.o	:	$(TOPDIR)/assets/icons.pak
+
+# and the certificate authorities for https by net.c
+net.o	:	$(TOPDIR)/assets/ca.pak
 
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data
